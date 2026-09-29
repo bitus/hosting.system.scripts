@@ -3917,7 +3917,7 @@ Usage:
 
   git-utils repo add <org/name[/branch]> [-n <key>]
   git-utils repo clone <repo> [<folder_name>]
-  git-utils repo update <repo> [--dry-run]
+  git-utils repo update <repo> [--ref <rev> | --latest] [--dry-run]
   git-utils repo redeploy <repo> [-i] [-t <s>] [--dry-run]
   git-utils repo status (<repo> | -a) [-i] [-t <s>]
   git-utils repo delete <repo> [-f] [--with-folders]
@@ -3928,7 +3928,7 @@ Usage:
   git-utils repo validate <repo> [--fix]
 
   git-utils folder repo [<path>]
-  git-utils folder update [<path>] [--dry-run]
+  git-utils folder update [<path>] [--ref <rev> | --latest] [--dry-run]
   git-utils folder redeploy [<path>] [-i] [-t <s>] [--dry-run]
   git-utils folder status [<path>]
   git-utils folder validate [<path>] [-c <check>]
@@ -3948,6 +3948,9 @@ Every command that emits a document accepts
 `plain` is line-oriented output for pipes. Where a command defines no line
 form it is identical to `text`.
 
+setup also installs the HTTP service, git-utils-http, as a systemd unit --
+or removes it, as HTTP_SERVICE in ~/.config/git-utils/service/.env says.
+
 Aliases:
   git-utils repos ...              same as 'git-utils repo ...'
   git-utils update ...             same as 'git-utils folder update ...'
@@ -3961,15 +3964,16 @@ EOF
 
 help_repo_info() {
     cat << 'EOF'
-git-utils repo info [<repo_key_or_full_name_or_path>]
+git-utils repo info <repo_key_or_full_name>
                     [--output-format json|text|yaml|plain]
 
-Prints one repo record, with its id as the first field. With no argument
-the current folder is used.
+Prints one repo record, with its id as the first field. Takes a repo key
+or a full repo name (org/name/branch) -- never a path. For a checkout,
+let folder repo find its key:
 
-The argument may be a repo key, a full repo name (org/name/branch), or a
-path to a cloned folder — the same three forms 'repo update' and
-'repo delete' accept. Exits 5 if nothing matches.
+  git-utils repo info "$(git-utils folder repo /path/to/checkout)"
+
+Exits 5 if nothing matches.
 EOF
 }
 

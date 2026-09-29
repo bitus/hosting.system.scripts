@@ -187,7 +187,9 @@ done
 check "116: a new main PID, active again" "$( [ "$restarted" -eq 1 ] && echo 1 || echo 0 )"
 check "116: the journal shows the exit 3 and the restart" \
     "$( journalctl -u "$UNIT" --since '2 min ago' --no-pager 2>/dev/null | grep -q 'idle; exiting 3' && echo 1 || echo 0 )"
-check "116: /health answers from the new process" "$( [ "$(health "$URL")" = "200" ] && echo 1 || echo 0 )"
+# is-active turns true when the process starts, a beat before it has bound
+# its socket -- so poll, as wait_active does, rather than ask once
+check "116: /health answers from the new process" "$( wait_active && echo 1 || echo 0 )"
 
 echo "=== 55/54: HTTP_SERVICE=no removes the unit and checks nothing else ==="
 set_env HTTP_SERVICE no

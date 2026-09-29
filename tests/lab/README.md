@@ -38,8 +38,8 @@ tests/lab/ssh.sh 'cd ~/ss/tests/git-utils && bash run-all.sh'   # git-utils regr
 ```
 
 `push.sh` copies `system-setup`, `git-utils`, `setup` and `command-shortcuts`
-to `~/$SS_LAB_DIR/`, and every `tests/system-setup/` suite to
-`~/$SS_LAB_DIR/tests/`. The suites are flat there, so `run-all.sh` looks for
+to `~/$SS_LAB_DIR/`, the HTTP service to `~/$SS_LAB_DIR/git-utils-http/`,
+and every `tests/system-setup/` suite to `~/$SS_LAB_DIR/tests/`. The suites are flat there, so `run-all.sh` looks for
 `tests/test-*.sh` on the VM while they live in `tests/system-setup/` here.
 
 The `tests/git-utils/` suites are the exception: they keep their
@@ -51,6 +51,15 @@ The git-utils suites need this VM rather than WSL for one reason: `01-core`
 and `17-exec-bit` call `git-utils setup`, which runs `sudo`. `sudo` keys its
 cached credential to a tty by default, and a non-interactive `wsl.exe` call
 has none — so those two suites can only be run somewhere sudo is passwordless.
+
+Fix 50-05 added two more reasons. Suites `33` and `34` run `git-utils-http`
+as a process and drive it with `curl` — that works anywhere with `python3`
+and `curl`. Suite `35` installs a **real systemd unit** for the service,
+watches systemd restart it, and removes it afterwards; it needs both
+systemd and passwordless sudo and skips itself out loud without them.
+Nothing it installs points outside the disposable `$HOME` the harness
+creates, but it is still a system unit on the host, which is one more
+reason this is a VM you are willing to lose.
 
 ## Why these are in the repo
 
