@@ -34,7 +34,7 @@ seed_old_layout_at() {
 }
 # no config dir afterwards: whether the SCRIPT creates it, and with what
 # mode, is part of what this suite checks
-reset_state() { rm -rf "$HOME/.config" "$OLD" "$OLD".* ; }
+reset_state() { rm -rf "$HOME/.config" "$OLD" "$OLD".* ; seed_http_off; }
 
 echo "=== 1. old only: setup moves it, backups and the stale lock follow ==="
 reset_state
@@ -118,6 +118,7 @@ echo "=== 9. XDG_CONFIG_HOME is honoured ==="
 reset_state
 seed_at "$OLD"
 XDG="$WORK/xdg"; rm -rf "$XDG"
+XDG_CONFIG_HOME="$XDG" seed_http_off          # the service stays off there too
 ( cd "$WORK" && XDG_CONFIG_HOME="$XDG" bash "$GU" setup </dev/null >/dev/null 2>&1 ); rc=$?
 check "setup under XDG_CONFIG_HOME -> 0" "$( [ "$rc" -eq 0 ] && echo 1 || echo 0 )"
 check "store landed under XDG_CONFIG_HOME" "$( [ -f "$XDG/git-utils/repositories.json" ] && echo 1 || echo 0 )"

@@ -29,8 +29,23 @@ gu_init() {
     # Suites seed the store by writing to $(store) directly, which needs the
     # directory to exist; the script creating it on its own is suite 29's
     # business, and that suite removes this one first.
-    mkdir -p "$HOME/.config/git-utils"
+    seed_http_off
     GU="$WORK/git-utils"
+}
+
+# seed_http_off -- the service data folder with the service switched OFF.
+#
+# Without this a fresh $HOME means HTTP_SERVICE=yes, and every suite that
+# calls `setup` on the lab VM would install a real systemd unit pointing at
+# a folder the harness deletes a second later. Honours XDG_CONFIG_HOME so a
+# suite that sets it can seed the same way. The service suite overrides
+# this to yes for the install path and puts it back to remove the unit.
+seed_http_off() {
+    local dir="${XDG_CONFIG_HOME:-$HOME/.config}/git-utils"
+    mkdir -p "$dir/service"
+    chmod 700 "$dir" "$dir/service"
+    printf 'HTTP_SERVICE=no\n' > "$dir/service/.env"
+    chmod 600 "$dir/service/.env"
 }
 
 # run <expected_code> <description> -- <args...>

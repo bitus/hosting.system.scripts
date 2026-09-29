@@ -194,10 +194,13 @@ http POST /repositories/hw1/update
 check "110: update meanwhile -> 409: the lock is held by the runaway" "$( [ "$HTTP_CODE" = "409" ] && echo 1 || echo 0 )"
 http GET /repositories/hw1
 check "110: GET works meanwhile" "$( [ "$HTTP_CODE" = "200" ] && echo 1 || echo 0 )"
-for i in $(seq 1 120); do [ -f "$WORK/done" ] && break; sleep 0.1; done
-sleep 1
+# `done` marks the end of the shim's sleep, not of the real git-utils run
+# that follows it -- so the thing to wait for is the reaper's own log line,
+# which is written only when the subprocess has actually exited. Under full
+# gate load the real update can take several seconds after the marker.
+for i in $(seq 1 600); do grep -q 'finished after' "$HTTP_LOG" && break; sleep 0.1; done
 check "the work finished on its own" "$( [ -f "$WORK/done" ] && echo 1 || echo 0 )"
-check "and was logged as finished" "$( grep -q 'finished after' "$HTTP_LOG" && echo 1 || echo 0 )"
+check "and was logged as finished by the reaper" "$( grep -q 'finished after' "$HTTP_LOG" && echo 1 || echo 0 )"
 rm -f "$WORK/slow"
 http POST /repositories/hw1/update
 check "111: lock released by the reaper; the next update runs" "$( [ "$HTTP_CODE" = "200" ] && echo 1 || echo 0 )"
