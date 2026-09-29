@@ -38,6 +38,21 @@ readonly LOCK_WAIT=10
 readonly IMAGES_FILE_NAME=".images"
 readonly COMPOSE_PROFILE_WILDCARD='*'
 
+# The fetch every update runs. Four flags, each load-bearing (fix 50-05,
+# verified on git 2.47 and 2.48): --tags brings a pinned tag in; --force is
+# what makes a MOVED tag arrive -- without it git refuses ("would clobber
+# existing tag") and exits 1, so one re-tagged release upstream would fail
+# every later update, pinned or not; --prune --prune-tags drop a tag deleted
+# upstream, so folder update and folder status agree that it is gone. The
+# cost: a tag that exists only locally is pruned too.
+#
+# An array, not a string: this script runs with IFS=$'\n\t', so an unquoted
+# string would not split on the spaces.
+readonly -a FETCH_ARGS=(fetch origin --tags --force --prune --prune-tags)
+# What --ref accepts and what a pin may hold: a commit id or a tag name,
+# never something that could be read as a flag.
+readonly PIN_REGEX='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+
 declare -A DEP_PACKAGE=(
     [git]="git"
     [realpath]="coreutils"
@@ -2511,7 +2526,7 @@ cmd_repo_redeploy() {
 # cmd_repo_update -- folder update across every location of one record.
 cmd_repo_update() {
     local args=()
-    FU_DRY=0
+    FU_DRY=0 FU_REF="" FU_LATEST=0
     while [ $# -gt 0 ]; do
         case "$1" in
             -h|--help) help_repo_update; exit 0 ;;
@@ -2773,6 +2788,24 @@ redeploy_check_flags() {
 # FU_DRY -- set by both callers of fu_run. A global rather than a parameter
 # so the fan-out helper can call every folder-level worker the same way.
 FU_DRY=0
+# FU_REF / FU_LATEST -- the target, same contract as FU_DRY. A ref is a
+# commit id or a tag; --latest is origin/<branch> said out loud. Empty and
+# 0 is the plain run. Phase 3 of fix 50-05 gives the plain run a third
+# meaning -- the record's pin -- which is why this is not a boolean.
+FU_REF=""
+FU_LATEST=0
+
+# fu_validate_target -- the parse-time rules for --ref / --latest, shared by
+# both callers so they cannot drift. Runs before the pre-checks: a bad
+# argument should not be answered with "store not found".
+fu_validate_target() {
+    if [ -n "$FU_REF" ] && [ "$FU_LATEST" -eq 1 ]; then
+        die "$E_ARGS" "--ref and --latest cannot be combined"
+    fi
+    if [ -n "$FU_REF" ] && [[ ! "$FU_REF" =~ $PIN_REGEX ]]; then
+        die "$E_ARGS" "invalid ref: '$FU_REF' (a commit id or a tag name)"
+    fi
+}
 
 # fu_run <loc> -- update one checkout. Prints ONE status object; returns its
 # code. Never exits, so `repo update` can call it per location the way
@@ -2799,42 +2832,77 @@ fu_run() {
 
     # git writes progress to stderr and `reset`/`clean` write to stdout;
     # stdout belongs to the document, so their chatter is sent to stderr.
-    if ! git -C "$loc" fetch origin >&2; then
+    if ! git -C "$loc" "${FETCH_ARGS[@]}" >&2; then
         status_obj "$E_CMDOUTPUT" "Failed" "git fetch failed"
         return "$E_CMDOUTPUT"
     fi
 
-    # Plumbing, not `git status | grep behind`: status output is localised,
-    # and on a DIVERGED branch it says "have diverged" with no "behind" in
-    # it -- so the one case reset --hard exists to repair would report
-    # nothing to do. rev-list counts what the remote has and we do not, which
-    # is non-zero for behind and diverged alike.
-    local behind
-    if ! behind="$(git -C "$loc" rev-list --count "HEAD..origin/$branch" 2>/dev/null)"; then
-        status_obj "$E_CMDOUTPUT" "Failed" "cannot compare against origin/$branch"
-        return "$E_CMDOUTPUT"
-    fi
-    case "$behind" in
-        ""|*[!0-9]*)
-            status_obj "$E_CMDOUTPUT" "Failed" "unexpected rev-list output: '$behind'"
-            return "$E_CMDOUTPUT" ;;
-    esac
+    # Two modes from here. A ref is decided by sha EQUALITY, which is what
+    # lets a rollback to an older commit work -- `rev-list HEAD..<older>` is
+    # 0 and would call it nothing to do. The plain branch mode keeps 50-04's
+    # behind-test unchanged: a checkout that is merely AHEAD of its remote is
+    # still 22 there, and equality would silently reset it.
+    local target dry_desc done_desc
+    if [ -n "$FU_REF" ]; then
+        local sha arc=0
+        if ! sha="$(git -C "$loc" rev-parse --verify -q "${FU_REF}^{commit}")"; then
+            status_obj "$E_NOTFOUND" "Failed" "ref '$FU_REF' does not resolve"
+            return "$E_NOTFOUND"
+        fi
+        # A deployment record names a branch; a ref off that branch is a
+        # wrong argument, not a missing one. Exactly 1 means "no", anything
+        # else non-zero means git could not answer (128 for an unknown rev).
+        git -C "$loc" merge-base --is-ancestor "$sha" "origin/$branch" 2>/dev/null || arc=$?
+        if [ "$arc" -eq 1 ]; then
+            status_obj "$E_ARGS" "Failed" "ref '$FU_REF' is not on origin/$branch"
+            return "$E_ARGS"
+        elif [ "$arc" -ne 0 ]; then
+            status_obj "$E_CMDOUTPUT" "Failed" "cannot test whether '$FU_REF' is on origin/$branch"
+            return "$E_CMDOUTPUT"
+        fi
+        if [ "$(git -C "$loc" rev-parse HEAD 2>/dev/null)" = "$sha" ]; then
+            status_obj "$E_NOUPDATE" "Skipped" "Already at $FU_REF"
+            return "$E_NOUPDATE"
+        fi
+        target="$sha"
+        dry_desc="Would reset to $FU_REF (${sha:0:7})"
+        done_desc="Reset to $FU_REF (${sha:0:7})"
+    else
+        # Plumbing, not `git status | grep behind`: status output is localised,
+        # and on a DIVERGED branch it says "have diverged" with no "behind" in
+        # it -- so the one case reset --hard exists to repair would report
+        # nothing to do. rev-list counts what the remote has and we do not, which
+        # is non-zero for behind and diverged alike.
+        local behind
+        if ! behind="$(git -C "$loc" rev-list --count "HEAD..origin/$branch" 2>/dev/null)"; then
+            status_obj "$E_CMDOUTPUT" "Failed" "cannot compare against origin/$branch"
+            return "$E_CMDOUTPUT"
+        fi
+        case "$behind" in
+            ""|*[!0-9]*)
+                status_obj "$E_CMDOUTPUT" "Failed" "unexpected rev-list output: '$behind'"
+                return "$E_CMDOUTPUT" ;;
+        esac
 
-    if [ "$behind" -eq 0 ]; then
-        # 22 is a success in the everyday sense -- nothing was wrong, there
-        # was simply nothing to do -- so the status passes. It is distinct
-        # from 0 so a cron job can tell 'deployed' from 'no change' without
-        # parsing anything, and so the fan-out can count it as a skip.
-        status_obj "$E_NOUPDATE" "Skipped" "Already up to date"
-        return "$E_NOUPDATE"
+        if [ "$behind" -eq 0 ]; then
+            # 22 is a success in the everyday sense -- nothing was wrong, there
+            # was simply nothing to do -- so the status passes. It is distinct
+            # from 0 so a cron job can tell 'deployed' from 'no change' without
+            # parsing anything, and so the fan-out can count it as a skip.
+            status_obj "$E_NOUPDATE" "Skipped" "Already up to date"
+            return "$E_NOUPDATE"
+        fi
+        target="origin/$branch"
+        dry_desc="$behind commit(s) available"
+        done_desc="Updated $behind commit(s)"
     fi
 
     if [ "$FU_DRY" -eq 1 ]; then
-        status_obj 0 "Ok" "$behind commit(s) available"
+        status_obj 0 "Ok" "$dry_desc"
         return 0
     fi
 
-    if ! git -C "$loc" reset --hard "origin/$branch" >&2; then
+    if ! git -C "$loc" reset --hard "$target" >&2; then
         status_obj "$E_CMDOUTPUT" "Failed" "git reset --hard failed"
         return "$E_CMDOUTPUT"
     fi
@@ -2842,18 +2910,23 @@ fu_run() {
         status_obj "$E_CMDOUTPUT" "Failed" "git clean failed"
         return "$E_CMDOUTPUT"
     fi
-    status_obj 0 "Ok" "Updated $behind commit(s)"
+    status_obj 0 "Ok" "$done_desc"
     return 0
 }
 
 # cmd_folder_update -- bring one checkout up to date, if it is behind.
 cmd_folder_update() {
     local args=()
-    FU_DRY=0
+    FU_DRY=0 FU_REF="" FU_LATEST=0
     while [ $# -gt 0 ]; do
         case "$1" in
             -h|--help) help_folder_update; exit 0 ;;
             --dry-run) FU_DRY=1; shift ;;
+            --ref)
+                [ $# -ge 2 ] || die "$E_ARGS" "--ref requires a value"
+                FU_REF="$2"; shift 2 ;;
+            --ref=*) FU_REF="${1#*=}"; shift ;;
+            --latest) FU_LATEST=1; shift ;;
             --output-format)
                 [ $# -ge 2 ] || die "$E_ARGS" "--output-format requires a value"
                 output_format_set "$2"; shift 2 ;;
@@ -2864,6 +2937,7 @@ cmd_folder_update() {
         esac
     done
     [ "${#args[@]}" -le 1 ] || die "$E_ARGS" "unexpected argument: ${args[1]}"
+    fu_validate_target
 
     precheck_common
     precheck_store
@@ -3629,25 +3703,39 @@ EOF
 
 help_folder_update() {
     cat << 'EOF'
-git-utils folder update [<path>] [--dry-run]
+git-utils folder update [<path>] [--ref <commit|tag> | --latest] [--dry-run]
                         [--output-format json|text|yaml|plain]
 
-Updates one checkout, but only when it is actually behind its remote. With
-no argument the current folder is used. Also available as 'git-utils update'.
+Updates one checkout. With no argument the current folder is used. Also
+available as 'git-utils update'.
 
   1. folder validate; a folder that does not check out is not reset
-  2. git fetch origin
-  3. if the remote has commits this checkout does not:
-     git reset --hard origin/<branch> && git clean -fd
+  2. git fetch origin --tags --force --prune --prune-tags
+  3. decide the target and whether HEAD is already there
+  4. git reset --hard <target> && git clean -fd
+
+  --ref <rev>   reset to a commit id or a tag, for this run only. The rev
+                must resolve after the fetch (5 if not) and must be on
+                origin/<branch> (2 if not); a rollback to an older commit
+                on the branch is allowed. Nothing is written to the store.
+  --latest      follow origin/<branch>: reset only when the remote has
+                commits this checkout does not. This is also what a plain
+                run does today; repo update gives the two a difference.
 
 The branch comes from the checkout, which folder validate has already
 reconciled with the record.
 
+The fetch takes moved tags (--force) and drops tags deleted upstream
+(--prune-tags). The latter also removes tags that exist only locally; a
+deployment checkout has none.
+
 --dry-run stops after step 3's decision. It still fetches, so it writes to
 .git, but never touches the working tree.
 
-Exits 0 when it updated (or would, under --dry-run), 22 when already up to
-date, 10 on a git failure, or the failing check's code from folder validate.
+Exits 0 when it updated (or would, under --dry-run), 22 when already at the
+target, 5 for a ref that does not resolve, 2 for a ref off the branch or
+--ref with --latest, 10 on a git failure, or the failing check's code from
+folder validate.
 
 Note that 'reset --hard' and 'clean -fd' discard local commits and untracked
 files in the checkout. That is the intended behaviour for a deployment
