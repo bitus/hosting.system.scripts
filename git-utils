@@ -859,6 +859,57 @@ repos_get_images() {
         "$REPOS_FILE"
 }
 
+# repos_pin_valid <key> -- the stored pinned_ref is a string matching
+# PIN_REGEX. Checked with jq rather than through repos_get_field, which
+# would render a number 3 or a null as text that passes the regex.
+repos_pin_valid() {
+    jq -e --arg k "$1" --arg re "$PIN_REGEX" \
+        '.repositories[$k].pinned_ref | type == "string" and test($re)' \
+        "$REPOS_FILE" >/dev/null 2>&1
+}
+
+# repos_pin_write <key> <ref|""> -- raw writer; the caller holds the lock.
+#
+# An empty ref DELETES the field. Absent is the only unpinned shape --
+# never null, never "" -- so a 1.1 store with no pins validates untouched
+# and no schema bump is needed for the field to exist.
+repos_pin_write() {
+    local key="$1" ref="$2" tmp
+    tmp="$(jq --arg k "$key" --arg r "$ref" --arg now "$(now_iso8601)" \
+        'if $r == "" then del(.repositories[$k].pinned_ref)
+         else .repositories[$k].pinned_ref = $r end
+         | .repositories[$k].date_updated = $now' "$REPOS_FILE")" || return 1
+    printf '%s' "$tmp" | atomic_write "$REPOS_FILE" 600
+}
+
+# repos_pin_update <key> <ref|""> -- the locked, best-effort form for repo
+# update, with images_write's contract: the git work is done and its exit
+# code stands, so a store that cannot be written warns and returns 0. A
+# no-op when the record is already in that state, so a repeated pin does
+# not churn date_updated.
+repos_pin_update() {
+    local key="$1" ref="$2" cur
+    if [ -n "$ref" ] && [[ ! "$ref" =~ $PIN_REGEX ]]; then
+        warn "not recording an invalid pin '$ref' for '$key'"
+        return 0
+    fi
+    cur="$(repos_get_field "$key" pinned_ref)"
+    [ "$cur" != "$ref" ] || return 0
+
+    store_lock_soft || { warn "could not acquire lock to update the pin for '$key'"; return 0; }
+    if ! repos_check "$key"; then
+        store_unlock_soft
+        warn "repo record '$key' no longer exists; pin not recorded"
+        return 0
+    fi
+    if ! repos_pin_write "$key" "$ref"; then
+        store_unlock_soft
+        warn "failed to write the pin for '$key'"
+        return 0
+    fi
+    store_unlock_soft
+}
+
 repos_set_images() {
     local key="$1" images_json="$2" tmp
     tmp="$(jq --arg k "$key" --argjson imgs "$images_json" \
@@ -1655,10 +1706,25 @@ rv_fix() {
     fi
 
     unset -f _rv_add
-    [ -n "$changed" ] || return 0
+
+    # An invalid pin cannot be repaired into a valid one -- nothing says what
+    # it should have been -- so it is dropped, which returns the record to
+    # following its branch. Removal is a separate write: repos_set_fields
+    # merges and cannot delete.
+    local drop_pin=0
+    if repos_has_field "$id" pinned_ref && ! repos_pin_valid "$id"; then drop_pin=1; fi
+
+    [ -n "$changed" ] || [ "$drop_pin" -eq 1 ] || return 0
 
     store_lock
-    if ! repos_set_fields "$id" "$patch"; then
+    if [ "$drop_pin" -eq 1 ]; then
+        if repos_pin_write "$id" ""; then
+            if [ -z "$changed" ]; then changed="pinned_ref"; else changed="$changed, pinned_ref"; fi
+        else
+            warn "failed to remove the invalid pinned_ref of '$id'"
+        fi
+    fi
+    if [ "$patch" != "{}" ] && ! repos_set_fields "$id" "$patch"; then
         store_unlock
         warn "failed to write repairs for '$id' to $REPOS_FILE"
         return 0
@@ -1710,11 +1776,17 @@ rv_run() {
             fi
         done
     fi
+    # pinned_ref is optional; when present it must be a string a pin could
+    # have produced, because folder update hands it to git as an argv.
+    local bad_pin=0
+    if repos_has_field "$id" pinned_ref && ! repos_pin_valid "$id"; then bad_pin=1; fi
     # Still-missing fields outrank a partial repair: name, org and branch have
     # nothing to be backfilled from, so a --fix run can legitimately leave the
     # record incomplete and must say so rather than claim "Fixed".
     if [ -n "$missing_str" ]; then
         s_fields="$(status_obj "$E_DBFORMAT" "Failed" "Missing fields: $missing_str")"
+    elif [ "$bad_pin" -eq 1 ]; then
+        s_fields="$(status_obj "$E_DBFORMAT" "Failed" "Invalid pinned_ref: must be a commit id or a tag name")"
     elif [ -n "$fixed" ]; then
         s_fields="$(status_obj 0 "Fixed" "Repaired: $fixed")"
     else
@@ -2531,6 +2603,11 @@ cmd_repo_update() {
         case "$1" in
             -h|--help) help_repo_update; exit 0 ;;
             --dry-run) FU_DRY=1; shift ;;
+            --ref)
+                [ $# -ge 2 ] || die "$E_ARGS" "--ref requires a value"
+                FU_REF="$2"; shift 2 ;;
+            --ref=*) FU_REF="${1#*=}"; shift ;;
+            --latest) FU_LATEST=1; shift ;;
             --output-format)
                 [ $# -ge 2 ] || die "$E_ARGS" "--output-format requires a value"
                 output_format_set "$2"; shift 2 ;;
@@ -2541,6 +2618,7 @@ cmd_repo_update() {
         esac
     done
     [ "${#args[@]}" -le 1 ] || die "$E_ARGS" "unexpected argument: ${args[1]}"
+    fu_validate_target
 
     precheck_common
     precheck_store
@@ -2578,6 +2656,18 @@ cmd_repo_update() {
     # git work rather than instead of it.
     if [ -n "$FANOUT_ACTED" ] && [ "$FU_DRY" -eq 0 ]; then
         images_update_record "$REC_KEY" "$FANOUT_ACTED"
+    fi
+
+    # The pin, written AFTER the fan-out and only when no location failed:
+    # the record claims a pin only when the checkouts actually hold it. 22
+    # qualifies -- a location already at the pin has it. Never under
+    # --dry-run. Only repo update writes this field; folder update reads it.
+    if [ "$FU_DRY" -eq 0 ] && [ "$rc" -ne "$E_IO" ]; then
+        if [ -n "$FU_REF" ]; then
+            repos_pin_update "$REC_KEY" "$FU_REF"
+        elif [ "$FU_LATEST" -eq 1 ]; then
+            repos_pin_update "$REC_KEY" ""
+        fi
     fi
 
     local n_ok n_fail top
@@ -2842,11 +2932,32 @@ fu_run() {
     # 0 and would call it nothing to do. The plain branch mode keeps 50-04's
     # behind-test unchanged: a checkout that is merely AHEAD of its remote is
     # still 22 there, and equality would silently reset it.
+    # The plain run's third meaning: the record's pin. Read HERE, in the
+    # primitive, because `git-utils update` in a checkout is folder update --
+    # a pin the primitive ignored would roll forward under any operator habit
+    # or cron line, silently. Folder commands read the pin and never write it.
+    local ref="$FU_REF" via=""
+    if [ -z "$ref" ] && [ "$FU_LATEST" -eq 0 ]; then
+        local key pin
+        key="$(repos_find_by_location "$loc")"        # fv_run proved it is tracked
+        pin="$(repos_get_field "$key" pinned_ref)"
+        if [ -n "$pin" ]; then
+            # a stored value is data from a file and is about to become an
+            # argv for git; the same rule --ref is held to applies
+            if ! repos_pin_valid "$key"; then
+                status_obj "$E_DBFORMAT" "Failed" "record '$key' has an invalid pinned_ref; run repo validate --fix"
+                return "$E_DBFORMAT"
+            fi
+            ref="$pin"
+            via="pinned "
+        fi
+    fi
+
     local target dry_desc done_desc
-    if [ -n "$FU_REF" ]; then
+    if [ -n "$ref" ]; then
         local sha arc=0
-        if ! sha="$(git -C "$loc" rev-parse --verify -q "${FU_REF}^{commit}")"; then
-            status_obj "$E_NOTFOUND" "Failed" "ref '$FU_REF' does not resolve"
+        if ! sha="$(git -C "$loc" rev-parse --verify -q "${ref}^{commit}")"; then
+            status_obj "$E_NOTFOUND" "Failed" "${via}ref '$ref' does not resolve"
             return "$E_NOTFOUND"
         fi
         # A deployment record names a branch; a ref off that branch is a
@@ -2854,19 +2965,19 @@ fu_run() {
         # else non-zero means git could not answer (128 for an unknown rev).
         git -C "$loc" merge-base --is-ancestor "$sha" "origin/$branch" 2>/dev/null || arc=$?
         if [ "$arc" -eq 1 ]; then
-            status_obj "$E_ARGS" "Failed" "ref '$FU_REF' is not on origin/$branch"
+            status_obj "$E_ARGS" "Failed" "${via}ref '$ref' is not on origin/$branch"
             return "$E_ARGS"
         elif [ "$arc" -ne 0 ]; then
-            status_obj "$E_CMDOUTPUT" "Failed" "cannot test whether '$FU_REF' is on origin/$branch"
+            status_obj "$E_CMDOUTPUT" "Failed" "cannot test whether '$ref' is on origin/$branch"
             return "$E_CMDOUTPUT"
         fi
         if [ "$(git -C "$loc" rev-parse HEAD 2>/dev/null)" = "$sha" ]; then
-            status_obj "$E_NOUPDATE" "Skipped" "Already at $FU_REF"
+            status_obj "$E_NOUPDATE" "Skipped" "Already at ${via}$ref"
             return "$E_NOUPDATE"
         fi
         target="$sha"
-        dry_desc="Would reset to $FU_REF (${sha:0:7})"
-        done_desc="Reset to $FU_REF (${sha:0:7})"
+        dry_desc="Would reset to ${via}$ref (${sha:0:7})"
+        done_desc="Reset to ${via}$ref (${sha:0:7})"
     else
         # Plumbing, not `git status | grep behind`: status output is localised,
         # and on a DIVERGED branch it says "have diverged" with no "behind" in
@@ -3917,13 +4028,25 @@ EOF
 
 help_repo_update() {
     cat << 'EOF'
-git-utils repo update <repo_key_or_full_name> [--dry-run]
-                      [--output-format json|text|yaml|plain]
+git-utils repo update <repo_key_or_full_name> [--ref <commit|tag> | --latest]
+                      [--dry-run] [--output-format json|text|yaml|plain]
 
 Runs folder update on every location of one record. A path is not accepted;
 to update a single checkout use:
 
   git-utils folder update <path>
+
+  --ref <rev>   reset every location to a commit id or a tag, and record
+                it on the record as pinned_ref. From then on a plain
+                update holds that pin -- every location, and folder
+                update in any of them -- until --latest releases it.
+  --latest      follow origin/<branch> again, and remove pinned_ref.
+  (nothing)     the pin if the record has one, else origin/<branch>.
+
+The pin is written after the run and only when no location failed, so
+the record claims a pin only when the checkouts actually hold it; a
+location already at the pin counts as holding it. Never written under
+--dry-run. Only this command writes the pin; folder update reads it.
 
 Every location is processed even after one fails, so one broken checkout does
 not hide the state of the others.
