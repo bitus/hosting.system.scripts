@@ -2451,7 +2451,7 @@ rs_repo() {
     jq -nc --arg k "$key" --argjson rec "$(jq -c --arg k "$key" '.repositories[$k]' "$REPOS_FILE")" \
         --argjson st "$top" --argjson im "$images" --argjson lo "$locs_doc" \
         '{id: $k}
-         + ($rec | {name, org, branch, visibility, foreign, origin})
+         + ($rec | {name, org, branch, visibility, foreign, origin, pinned_ref})
          + {status: $st, images: $im, locations: $lo}'
 
     return "$(jq -r '.code' <<< "$top")"
@@ -3104,14 +3104,52 @@ cmd_folder_repo() {
 # trade-off is that this compares the remote branch head against local HEAD
 # and so answers "different", not "behind/ahead/diverged" -- which is enough
 # here. folder update does the fetch and gets the exact answer.
+# fs_target_commit <loc> <branch> <pin> -- the commit an update would go to,
+# by the cheapest means that is CORRECT for each shape of target:
+#
+#   no pin       the remote branch head   ls-remote refs/heads/<branch>
+#   pinned sha   the sha itself, locally  rev-parse <pin>^{commit}
+#   pinned tag   the tag's REMOTE commit  ls-remote refs/tags/<pin> + ^{}
+#
+# A sha cannot move, so the remote has nothing to add. A tag can, and this
+# command does not fetch -- so it asks the remote, the same way it already
+# asks about the branch, and takes the peeled ^{} line that carries the
+# commit of an annotated tag (a lightweight tag has only the plain line).
+# Tag or sha is decided by whether refs/tags/<pin> exists locally, never by
+# sniffing hex: a tag may look like a short sha. The pinned tag is always
+# local, because the update that set the pin fetched it.
+#
+# ls-remote prints NOTHING and exits 0 for a ref that does not exist, so
+# emptiness is tested, never the exit code -- or a deleted pin would read
+# as "up to date". Returns 1 for the remote, 2 for a pin that cannot be
+# resolved; the caller words those differently.
+fs_target_commit() {
+    local loc="$1" branch="$2" pin="$3" out
+    if [ -z "$pin" ]; then
+        out="$(run_bounded git -C "$loc" ls-remote origin "refs/heads/$branch" 2>/dev/null)" || return 1
+        out="${out%%$'\t'*}"
+        [ -n "$out" ] || return 1
+    elif git -C "$loc" rev-parse --verify -q "refs/tags/$pin" >/dev/null 2>&1; then
+        out="$(run_bounded git -C "$loc" ls-remote origin "refs/tags/$pin" "refs/tags/$pin^{}" 2>/dev/null)" || return 1
+        out="$(printf '%s\n' "$out" \
+            | awk -F'\t' '$2 ~ /\^\{\}$/ {p=$1} $2 !~ /\^\{\}$/ {t=$1} END {print (p != "" ? p : t)}')"
+        [ -n "$out" ] || return 2
+    else
+        out="$(git -C "$loc" rev-parse --verify -q "${pin}^{commit}" 2>/dev/null)" || return 2
+        [ -n "$out" ] || return 2
+    fi
+    printf '%s' "$out"
+}
+
+# fs_update_available <loc> <branch> <pin> -- "would folder update change
+# anything": HEAD against fs_target_commit. Propagates its 1/2.
 fs_update_available() {
-    local loc="$1" branch="$2" remote rhead lhead
-    remote="$(run_bounded git -C "$loc" ls-remote origin "refs/heads/$branch" 2>/dev/null)" || return 1
-    [ -n "$remote" ] || return 1
-    rhead="${remote%%$'\t'*}"
+    local loc="$1" target lhead rc=0
+    target="$(fs_target_commit "$loc" "$2" "$3")" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
     lhead="$(git -C "$loc" rev-parse HEAD 2>/dev/null)" || return 1
     [ -n "$lhead" ] || return 1
-    if [ "$rhead" = "$lhead" ]; then printf 'false'; else printf 'true'; fi
+    if [ "$target" = "$lhead" ]; then printf 'false'; else printf 'true'; fi
 }
 
 # fs_images <loc> -- the live compose images as a JSON array.
@@ -3179,11 +3217,17 @@ fs_images() {
 # Prints the document and RETURNS the code -- it does not exit, because
 # repo status nests one of these per location and cannot afford a worker that
 # leaves. fs_run is where the return becomes the caller's.
+# fs_emit <path> <status> <commit> <pinned_ref> <update_available>
+#         <docker_running> <images> <rc>
+# commit and pinned_ref are strings; empty means null.
 fs_emit() {
-    jq -nc --arg p "$1" --argjson s "$2" --argjson u "$3" \
-        --argjson d "$4" --argjson i "$5" \
-        '{path: $p, status: $s, update_available: $u, docker_running: $d, images: $i}'
-    return "$6"
+    jq -nc --arg p "$1" --argjson s "$2" --arg c "$3" --arg pr "$4" \
+        --argjson u "$5" --argjson d "$6" --argjson i "$7" \
+        '{path: $p, status: $s,
+          commit: (if $c == "" then null else $c end),
+          pinned_ref: (if $pr == "" then null else $pr end),
+          update_available: $u, docker_running: $d, images: $i}'
+    return "$8"
 }
 
 # fs_run <loc> -- the folder status document; returns its code.
@@ -3198,20 +3242,38 @@ fs_run() {
         5|6)
             fs_emit "$loc" "$(jq -c '[.location, .worktree, .tracking, .origin]
                                      | map(select(.status == "Failed")) | .[0]' <<< "$fvout")" \
-                    null null '[]' "$rc"
+                    "" "" null null '[]' "$rc"
             return ;;
     esac
 
+    # The commit, and the record's pin. Both are what update_available is
+    # measured against, so both are in the document: a reader can see not
+    # only THAT an update is available but what the checkout is being held
+    # to. fv_run has proven the folder is tracked, so the key resolves.
+    local commit key pin
+    commit="$(git -C "$loc" rev-parse HEAD 2>/dev/null)" || commit=""
+    key="$(repos_find_by_location "$loc")"
+    pin="$(repos_get_field "$key" pinned_ref)"
+
     # 2. A network fault must not hide the container state, so this failure is
     #    RECORDED and the run continues. Its code outranks whatever the later
-    #    steps report.
-    local tracked_rc=0 update_available=null branch
+    #    steps report. A pin that cannot be resolved is the same kind of
+    #    unknown -- never reported as "no update".
+    local tracked_rc=0 tracked_desc="Cannot determine whether the remote has updates"
+    local update_available=null branch urc=0
     branch="$(adopt_current_branch "$loc" 2>/dev/null)" || branch=""
     if [ -z "$branch" ]; then
         tracked_rc="$E_CMDOUTPUT"
-    elif ! update_available="$(fs_update_available "$loc" "$branch")"; then
+    elif [ -n "$pin" ] && ! repos_pin_valid "$key"; then
         tracked_rc="$E_CMDOUTPUT"
-        update_available=null
+        tracked_desc="Invalid pinned_ref on record '$key'; run repo validate --fix"
+    else
+        update_available="$(fs_update_available "$loc" "$branch" "$pin")" || urc=$?
+        if [ "$urc" -ne 0 ]; then
+            tracked_rc="$E_CMDOUTPUT"
+            update_available=null
+            [ "$urc" -ne 2 ] || tracked_desc="Pinned ref '$pin' cannot be resolved"
+        fi
     fi
 
     # 3. Not a compose project: docker is irrelevant to this folder and is
@@ -3219,12 +3281,12 @@ fs_run() {
     #    different answer from "nothing is running".
     if ! images_is_compose_project "$loc"; then
         if [ "$tracked_rc" -ne 0 ]; then
-            fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "Cannot determine whether the remote has updates")" \
-                    "$update_available" null '[]' "$tracked_rc"
+            fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "$tracked_desc")" \
+                    "$commit" "$pin" "$update_available" null '[]' "$tracked_rc"
             return
         fi
         fs_emit "$loc" "$(status_obj 0 "Ok" "Not a docker compose project")" \
-                "$update_available" null '[]' 0
+                "$commit" "$pin" "$update_available" null '[]' 0
         return
     fi
 
@@ -3233,7 +3295,7 @@ fs_run() {
         local code="$tracked_rc"
         [ "$code" -ne 0 ] || code="$E_PRECHECK"
         fs_emit "$loc" "$(status_obj "$E_PRECHECK" "Failed" "docker is not available")" \
-                "$update_available" null '[]' "$code"
+                "$commit" "$pin" "$update_available" null '[]' "$code"
         return
     fi
 
@@ -3244,7 +3306,7 @@ fs_run() {
         0) running=true ;;
         1) running=false ;;
         *) fs_emit "$loc" "$(status_obj "$E_PRECHECK" "Failed" "cannot determine whether the project is running")" \
-                   "$update_available" null '[]' "$E_PRECHECK"
+                   "$commit" "$pin" "$update_available" null '[]' "$E_PRECHECK"
            return ;;
     esac
 
@@ -3252,11 +3314,11 @@ fs_run() {
     images="$(fs_images "$loc")" || images='[]'
 
     if [ "$tracked_rc" -ne 0 ]; then
-        fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "Cannot determine whether the remote has updates")" \
-                "$update_available" "$running" "$images" "$tracked_rc"
+        fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "$tracked_desc")" \
+                "$commit" "$pin" "$update_available" "$running" "$images" "$tracked_rc"
         return
     fi
-    fs_emit "$loc" "$(status_obj 0 "Ok")" "$update_available" "$running" "$images" 0
+    fs_emit "$loc" "$(status_obj 0 "Ok")" "$commit" "$pin" "$update_available" "$running" "$images" 0
 }
 
 cmd_folder_status() {
@@ -3882,14 +3944,22 @@ Reports one folder: whether its remote has anything new, whether its compose
 containers are running, and how the running containers compare with the
 images on disk. With no argument the current folder is used.
 
+  commit             the checkout's HEAD; null when it is not a work tree
+  pinned_ref         the record's pin; null when it follows its branch
   update_available   true/false, or null when it could not be determined
   docker_running     true/false, or null when this is not a compose project
   images             one entry per compose service
 
-Nothing is changed. update_available uses `git ls-remote`, not a fetch, so
-.git is never written to -- the trade-off is that it answers "different",
-not "behind or ahead". folder update does the fetch and gets the exact
-answer.
+Nothing is changed. update_available asks "would folder update change
+anything", measured against whatever that update would go to: the remote
+branch head, or the pin. A pinned tag is looked up ON THE REMOTE, so a tag
+moved upstream shows as an update; a pinned commit needs no lookup. All of
+it uses `git ls-remote`, never a fetch, so .git is never written to -- the
+trade-off is that it answers "different", not "behind or ahead". folder
+update does the fetch and gets the exact answer.
+
+A pin that cannot be resolved -- its tag deleted upstream, its commit
+missing locally -- is Failed (10) with update_available null, never false.
 
 A remote that cannot be reached does NOT hide the container state: the
 failure is recorded, the run continues, and its code outranks the rest.
