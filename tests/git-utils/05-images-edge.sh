@@ -29,11 +29,11 @@ run 0 "clone imz2 -> 0" repo clone imz2 "$WORK/f2"
 # edit would just be wiped by `git clean -fd` before collection)
 echo 'ro2:v2' >> "$WORK/seed2/.images"
 push_seed 2
-chmod 555 "$HOME"
+chmod 555 "$(dirname "$(store)")"   # the store's own directory, not $HOME (fix 50-05)
 run 0 "update imz2 with HOME read-only -> still 0" repo update imz2
 check "warned about failing to write images" \
     "$( echo "$LAST_ERR" | grep -qi 'failed to write images\|could not acquire lock' && echo 1 || echo 0 )"
-chmod 755 "$HOME"
+chmod 700 "$(dirname "$(store)")"
 check "images unchanged (write was blocked)" "$( [ "$(images_of imz2)" = '["ro:v1"]' ] && echo 1 || echo 0 )"
 
 echo "=== 25: lock held elsewhere > LOCK_WAIT -> warning only, not exit 3 ==="
@@ -50,7 +50,7 @@ push_seed 3
 # wait later and the holder released first -- the lock was then ACQUIRED and
 # no warning appeared. Holding until killed removes the timing dependency
 # without adding the hold time to the suite's runtime.
-( exec 9>"$HOME/.repositories.json.lock"; flock 9; sleep 120 ) &
+( exec 9>"$(store).lock"; flock 9; sleep 120 ) &
 LOCKPID=$!
 sleep 1
 START=$(date +%s)

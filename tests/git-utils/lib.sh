@@ -3,7 +3,7 @@
 #
 # Each suite sources this, sets WORK to a disposable directory, and calls
 # gu_init. HOME is pointed at a temp dir so the real ~/.ssh and
-# ~/.repositories.json are never touched.
+# ~/.config/git-utils are never touched.
 #
 # Override the script under test with GU_SRC=/path/to/git-utils.
 
@@ -22,6 +22,14 @@ gu_init() {
     cp "$GU_SRC" "$WORK/git-utils"
     chmod +x "$WORK/git-utils"
     export HOME="$WORK/home"
+    # The store resolves through XDG_CONFIG_HOME when it is set, and on a
+    # developer's shell it may well be -- pointing every suite at the real
+    # config directory. Unset, so HOME alone decides.
+    unset XDG_CONFIG_HOME
+    # Suites seed the store by writing to $(store) directly, which needs the
+    # directory to exist; the script creating it on its own is suite 29's
+    # business, and that suite removes this one first.
+    mkdir -p "$HOME/.config/git-utils"
     GU="$WORK/git-utils"
 }
 
@@ -95,7 +103,9 @@ EOF
 # The harness reaches into the store's internal structure, so these follow the
 # schema-1.1 layout (records live under .repositories).
 
-store() { printf '%s' "$HOME/.repositories.json"; }
+store()     { printf '%s' "$HOME/.config/git-utils/repositories.json"; }
+# the pre-50-05 location, for the migration suite only
+old_store() { printf '%s' "$HOME/.repositories.json"; }
 rec_field()      { jq -r --arg k "$1" --arg f "$2" '.repositories[$k][$f]' "$(store)"; }
 rec_has()        { jq -c --arg k "$1" --arg f "$2" '.repositories[$k] | has($f)' "$(store)"; }
 rec_exists()     { jq -e --arg k "$1" '.repositories | has($k)' "$(store)" >/dev/null 2>&1; }

@@ -21,8 +21,14 @@ readonly TIMEOUT_EXIT=124
 readonly PULL_TIMEOUT_DEFAULT=300 STATUS_TIMEOUT_DEFAULT=60
 readonly SCHEMA_VERSION="1.1"
 readonly SCHEMA_REGEX='^[0-9]+(\.[0-9]+)?$'
-readonly REPOS_FILE="$HOME/.repositories.json"
-readonly LOCK_FILE="$HOME/.repositories.json.lock"
+# The store lives under the XDG config directory since fix 50-05. Every
+# derived path -- lock, backups, temp files -- follows REPOS_FILE, so this
+# is the only place the location is decided. The old path survives solely
+# for store_migrate, which is the one place it is ever spelled.
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/git-utils"
+readonly REPOS_FILE="$CONFIG_DIR/repositories.json"
+readonly LOCK_FILE="$REPOS_FILE.lock"
+readonly REPOS_FILE_OLD="$HOME/.repositories.json"
 readonly SSH_DIR="$HOME/.ssh"
 readonly SSH_CONFIG="$SSH_DIR/config"
 readonly BASHRC="$HOME/.bashrc"
@@ -180,6 +186,33 @@ atomic_write() {
     mv "$tmp" "$file"
 }
 
+# config_dir_ensure -- the store's directory, created on first need.
+#
+# 0700, because the store names key files and the service .env beside it
+# holds a token. mkdir -p on an existing directory is a no-op, so this is
+# safe to call from every path that is about to write there.
+config_dir_ensure() {
+    [ -d "$CONFIG_DIR" ] && return 0
+    mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR"
+}
+
+# env_get <file> <key> -- one value from a systemd-dialect environment file.
+#
+# Reproduces what EnvironmentFile= hands a process (verified on systemd 257):
+# ONE layer of matching quotes removed, nothing else touched -- a trailing
+# "# comment" is part of the value, and the last assignment of a repeated
+# key wins. Never sources the file: its dialect is not bash's, and a value
+# is data, not something to execute. Prints nothing for a missing key.
+env_get() {
+    local file="$1" key="$2" v
+    v="$(sed -n "s/^${key}=//p" "$file" | tail -n1)"
+    case "$v" in
+        \"*\") v="${v#\"}"; v="${v%\"}" ;;
+        \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf '%s' "$v"
+}
+
 block_marker_open() {
     local id="${1:-}"
     if [ -n "$id" ]; then
@@ -284,6 +317,7 @@ store_lock_writable() {
 }
 
 store_lock() {
+    config_dir_ensure || die "$E_IO" "cannot create $CONFIG_DIR"
     store_lock_writable || die "$E_IO" "cannot open lock file $LOCK_FILE"
     exec 9>"$LOCK_FILE" || die "$E_IO" "cannot open lock file $LOCK_FILE"
     flock -w "$LOCK_WAIT" 9 || die "$E_IO" "could not acquire lock on $LOCK_FILE (busy)"
@@ -297,6 +331,7 @@ store_unlock() {
 # return 1 instead of dying on failure to open or acquire the lock.
 # Used only by images_write, whose failures must never affect exit code.
 store_lock_soft() {
+    config_dir_ensure || return 1
     store_lock_writable || return 1
     exec 9>"$LOCK_FILE" || return 1
     flock -w "$LOCK_WAIT" 9 2>/dev/null || { exec 9>&-; return 1; }
@@ -362,12 +397,30 @@ precheck_store_format() {
     esac
 }
 
+# precheck_store_location -- refuse a store that has not been migrated.
+#
+# Migration is something the operator asks for (`setup`, `validate --fix`),
+# never a side effect of a read -- so every other command stops here with the
+# instruction rather than moving the file itself. The both-exist case is
+# never resolved automatically: a store recreated after a half-done migration
+# is exactly the situation where guessing loses records.
+precheck_store_location() {
+    local rc=0
+    store_migrate check || rc=$?
+    case "$rc" in
+        0) ;;
+        1) die "$E_PRECHECK" "$(store_both_message)" ;;
+        *) die "$E_PRECHECK" "the store has moved to $REPOS_FILE; run 'git-utils setup' to migrate $REPOS_FILE_OLD" ;;
+    esac
+}
+
 # precheck_store -- for commands that read an existing store.
 #
 # NOTE: `validate` must NOT call this. Inspecting and repairing an unusable
 # store is that command's entire purpose, so it calls db_format_state itself
 # and reports the result instead of dying on it.
 precheck_store() {
+    precheck_store_location
     [ -f "$REPOS_FILE" ] || die "$E_PRECHECK" "$REPOS_FILE not found; run 'git-utils repo add' first"
     precheck_store_format
 }
@@ -380,6 +433,9 @@ precheck_store() {
 # write `.repositories[id]` alongside the existing root-level records and leave
 # the file half in each layout.
 precheck_store_creatable() {
+    # An unmigrated store must be refused here too, or the first `repo add`
+    # after an upgrade would create a second store beside the old one.
+    precheck_store_location
     [ -f "$REPOS_FILE" ] || return 0
     precheck_store_format
 }
@@ -589,9 +645,45 @@ db_convert_with_backup() {
     printf '%s' "$bak"
 }
 
+store_both_message() {
+    printf 'store found at both %s and %s; delete the stale one' "$REPOS_FILE_OLD" "$REPOS_FILE"
+}
+
+# store_migrate <check|apply> -- the pre-50-05 store at ~/.repositories.json.
+#
+# Returns 0 when there is nothing to do or the move was made, 1 when a store
+# exists at BOTH locations, 2 when only the old one exists under "check",
+# and 3 when the move itself failed. Backups move with the store and lose
+# their leading dot, so they sit beside it under the name backup_path would
+# give them now; a stale old lock file is simply dropped.
+#
+# Prints nothing: `validate --fix` calls this while its document owns stdout.
+store_migrate() {
+    local mode="$1"
+    [ -f "$REPOS_FILE_OLD" ] || return 0
+    [ ! -f "$REPOS_FILE" ] || return 1
+    [ "$mode" = "apply" ] || return 2
+
+    store_lock                                   # on the NEW path
+    if ! mv "$REPOS_FILE_OLD" "$REPOS_FILE"; then
+        store_unlock
+        return 3
+    fi
+    local b name
+    for b in "$REPOS_FILE_OLD".*.bak; do
+        [ -e "$b" ] || continue
+        name="${b##*/}"
+        mv "$b" "$CONFIG_DIR/${name#.}" || warn "could not move backup $b"
+    done
+    rm -f "$REPOS_FILE_OLD.lock"
+    store_unlock
+    return 0
+}
+
 repos_all_ids() { jq -r '.repositories | keys[]' "$REPOS_FILE"; }
 
 repos_init() {
+    config_dir_ensure || die "$E_IO" "cannot create $CONFIG_DIR"
     [ -f "$REPOS_FILE" ] || jq -nc --arg v "$SCHEMA_VERSION" \
         '{schema: $v, repositories: {}}' | atomic_write "$REPOS_FILE" 600
 }
@@ -1687,6 +1779,28 @@ db_validate() {
     local fix="${1:-0}"
     local s_db s_schema state rc=0
 
+    # Location first, layout second: a store at the old path cannot be
+    # inspected until it is where every other command will look for it.
+    local moved="" mrc=0
+    store_migrate check || mrc=$?
+    if [ "$mrc" -eq 1 ]; then
+        s_db="$(status_obj "$E_PRECHECK" "Failed" "$(store_both_message)")"
+        jq -nc --argjson d "$s_db" '{database: $d}'
+        return 1
+    elif [ "$mrc" -eq 2 ]; then
+        if [ "$fix" != "1" ]; then
+            s_db="$(status_obj "$E_PRECHECK" "Failed" "Store is at the old location $REPOS_FILE_OLD; run --fix or 'git-utils setup'")"
+            jq -nc --argjson d "$s_db" '{database: $d}'
+            return 1
+        fi
+        if ! store_migrate apply; then
+            s_db="$(status_obj "$E_IO" "Failed" "Could not move $REPOS_FILE_OLD to $REPOS_FILE")"
+            jq -nc --argjson d "$s_db" '{database: $d}'
+            return 1
+        fi
+        moved="Moved from $REPOS_FILE_OLD"
+    fi
+
     if [ ! -f "$REPOS_FILE" ]; then
         s_db="$(status_obj "$E_NOTFOUND" "Failed" "Database file not found: $REPOS_FILE")"
         jq -nc --argjson d "$s_db" '{database: $d}'
@@ -1721,6 +1835,11 @@ db_validate() {
         state="$(db_format_state)"
     else
         s_db="$(status_obj 0 "Ok")"
+    fi
+    # A move is a repair too, and a run may have done both.
+    if [ -n "$moved" ]; then
+        s_db="$(jq -c --arg m "$moved" '.status = "Fixed"
+            | .description = (if .description == "" then $m else $m + "; " + .description end)' <<< "$s_db")"
     fi
 
     if [ "$state" != "ok" ]; then
@@ -1844,6 +1963,18 @@ cmd_setup() {
 
     [ -n "$final_org" ] && export GH_DEFAULT_ORG="$final_org"
     [ -n "$final_branch" ] && export GH_DEFAULT_BRANCH="$final_branch"
+
+    # The store moved in fix 50-05. setup is one of the two places that move
+    # it (validate --fix is the other); everything else refuses with a pointer
+    # here. Done last so an earlier failure leaves the store where it was.
+    local had_old=0 mrc=0
+    [ ! -f "$REPOS_FILE_OLD" ] || had_old=1
+    store_migrate apply || mrc=$?
+    case "$mrc" in
+        0) [ "$had_old" -eq 0 ] || info "moved $REPOS_FILE_OLD to $REPOS_FILE" ;;
+        1) die "$E_PRECHECK" "$(store_both_message)" ;;
+        *) die "$E_IO" "could not move $REPOS_FILE_OLD to $REPOS_FILE" ;;
+    esac
 
     info "setup complete."
     info "note: already-open shells need 'source ~/.bashrc' to pick up the changes."
@@ -3375,7 +3506,9 @@ that no longer exist are pruned and missing fields are backfilled.
 
 The conversion is the one operation that rewrites the whole file, so it
 is built and verified before anything irreversible happens, and the
-original is copied to a timestamped ~/.repositories.json.<UTC>.bak first.
+original is copied to a timestamped repositories.json.<UTC>.bak beside it
+first. With --fix a store still at the old ~/.repositories.json location is
+moved to ~/.config/git-utils/ before anything else is checked.
 Backups are never overwritten. A conversion that fails verification
 leaves the store untouched and writes no backup at all.
 
@@ -3579,6 +3712,10 @@ git-utils setup [-o|--default-org <org>] [-b|--default-branch <branch>]
 
 Installs git-utils as a symlink in /usr/local/sbin (or /usr/sbin) and
 configures GH_DEFAULT_ORG / GH_DEFAULT_BRANCH in ~/.bashrc.
+
+A store left at ~/.repositories.json by an older git-utils is moved to
+~/.config/git-utils/repositories.json, backups included. A store at both
+locations is an error: delete the stale one by hand and run setup again.
 
 Already-open shells must run 'source ~/.bashrc' to see the changes.
 EOF

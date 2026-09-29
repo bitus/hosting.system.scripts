@@ -7,8 +7,8 @@ set -u
 gu_init /tmp/gu-validate
 git_global_setup
 
-baks() { ls "$HOME"/.repositories.json.*.bak 2>/dev/null | wc -l; }
-bak_one() { ls "$HOME"/.repositories.json.*.bak 2>/dev/null | head -1; }
+baks() { ls "$(store)".*.bak 2>/dev/null | wc -l; }
+bak_one() { ls "$(store)".*.bak 2>/dev/null | head -1; }
 db() { echo "$LAST_OUT" | jq -r ".database.$1"; }
 sch() { echo "$LAST_OUT" | jq -r ".schema.$1"; }
 
@@ -82,7 +82,7 @@ check "4: both records survived the move" \
 check "4: exactly one backup written" "$( [ "$(baks)" = "1" ] && echo 1 || echo 0 )"
 BAK="$(bak_one)"
 check "4: backup name is timestamped" \
-    "$( echo "$BAK" | grep -q '\.repositories\.json\.[0-9]\{8\}T[0-9]\{6\}Z\.bak$' && echo 1 || echo 0 )"
+    "$( echo "$BAK" | grep -q '/repositories\.json\.[0-9]\{8\}T[0-9]\{6\}Z\.bak$' && echo 1 || echo 0 )"
 check "4: backup is mode 600" "$( [ "$(stat -c '%a' "$BAK")" = "600" ] && echo 1 || echo 0 )"
 check "4: backup holds the ORIGINAL old-format content" \
     "$( cmp -s "$WORK/old.before" "$BAK" && echo 1 || echo 0 )"
@@ -127,7 +127,7 @@ check "6: conversion reported failure" "$( [ $? -eq 7 ] && echo 1 || echo 0 )"
 check "6: store byte-identical" "$( cmp -s "$WORK/before6.json" "$(store)" && echo 1 || echo 0 )"
 check "6: no new backup written" "$( [ "$(baks)" = "$BAKS_BEFORE" ] && echo 1 || echo 0 )"
 check "6: no temp file left behind" \
-    "$( ls "$HOME"/.repositories.json.?????? 2>/dev/null | grep -q . && echo 0 || echo 1 )"
+    "$( ls "$(store)".?????? 2>/dev/null | grep -q . && echo 0 || echo 1 )"
 
 echo "=== 61: malformed schema value ==="
 echo '{"schema":"not-a-version","repositories":{}}' > "$(store)"

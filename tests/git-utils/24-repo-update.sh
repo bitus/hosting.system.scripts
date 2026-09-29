@@ -112,7 +112,7 @@ echo "=== 46: the image write is best-effort ==="
 publish seven
 printf 'nginx:1.27-alpine\nbusybox:1\n' > "$WORK/pub/.images"
 publish eight
-LOCK="$HOME/.repositories.json.lock"
+LOCK="$(store).lock"
 touch "$LOCK"; chmod 000 "$LOCK"
 run 0 "update with an unusable lock -> still 0" repo update ru1
 check "the checkouts were still updated" "$( grep -q eight "$WORK/a/f" && echo 1 || echo 0 )"
