@@ -54,6 +54,16 @@ EXIT_NOTRUNNING = 16
 # is the deadline for the work, the wall clock is the deadline for the answer.
 GRACE = 10
 
+# The self-restart watcher: how often the source file is polled, and how
+# long it must have been unchanged before the drain begins. `reset --hard`
+# writes files one at a time; exiting on the first change can load a
+# half-written tree.
+WATCH_POLL = 5.0
+WATCH_QUIET = 5.0
+# What the watcher exits with. Non-zero on purpose: Restart=on-failure
+# restarts it, while a deliberate `systemctl stop` is not fought.
+EXIT_RESTART = 3
+
 # The record fields never sent over the wire: they are paths, and the CD
 # service has no use for the host's filesystem layout.
 STRIPPED_FIELDS = ("private_key", "public_key")
@@ -139,15 +149,17 @@ def _last_line(text):
     return ""
 
 
-def run_git_utils(cfg, args, wall, on_done=None):
+def run_git_utils(cfg, args, wall, on_done=None, state=None):
     """Run git-utils with `args` and wait up to `wall` seconds for the answer.
 
     The wall clock bounds the RESPONSE, never the work. A git-utils command
     is never killed from outside -- a build killed midway is worse than a
     build that finishes late, and a `reset --hard` killed midway is a corrupt
     checkout -- so on expiry the process is handed to a reaper thread that
-    waits for it to finish, and `on_done` (the per-key lock release, from
-    phase 6) fires from whichever thread actually saw the end.
+    waits for it to finish. `on_done` (the per-key lock release) fires
+    exactly once, from whichever thread actually saw the end, and a run
+    that outlived its request is counted as in flight until then, so a
+    drain cannot exit under it.
     """
     argv = [cfg.git_utils] + list(args) + ["--output-format", "json"]
     log.info("run: %s", " ".join(argv[1:]))
@@ -160,15 +172,21 @@ def run_git_utils(cfg, args, wall, on_done=None):
         out, err = proc.communicate(timeout=wall)
     except subprocess.TimeoutExpired:
         log.warning("still running after %ds: %s", wall, " ".join(argv[1:]))
+        if state is not None:
+            state.inflight_inc()
 
         def reap():
-            o, e = proc.communicate()
-            log.info("finished after %.1fs, exit %d: %s",
-                     time.monotonic() - started, proc.returncode, " ".join(argv[1:]))
-            if e.strip():
-                log.debug("stderr: %s", e.rstrip())
-            if on_done:
-                on_done()
+            try:
+                o, e = proc.communicate()
+                log.info("finished after %.1fs, exit %d: %s",
+                         time.monotonic() - started, proc.returncode, " ".join(argv[1:]))
+                if e.strip():
+                    log.debug("stderr: %s", e.rstrip())
+            finally:
+                if on_done:
+                    on_done()
+                if state is not None:
+                    state.inflight_dec()
         threading.Thread(target=reap, name="reaper", daemon=False).start()
         return Outcome(timed_out=True, error="still running after %d s" % wall)
 
@@ -212,9 +230,38 @@ def http_status(outcome):
 # --- state shared across requests -------------------------------------------
 
 class State:
+    """What the request threads, the reapers and the watcher share."""
+
     def __init__(self, cfg):
         self.cfg = cfg
-        self.draining = False          # phase 6: set by the watcher
+        self.draining = False
+        self.exit_code = 0
+        self._locks = {}
+        self._locks_guard = threading.Lock()
+        self._inflight = 0
+        self._idle = threading.Condition()
+
+    def lock_for(self, key):
+        """One lock per repo key, created on first use. update and redeploy
+        both take it non-blocking; held means 409. GETs never take it."""
+        with self._locks_guard:
+            return self._locks.setdefault(key, threading.Lock())
+
+    # In flight: requests being handled, plus subprocesses that outlived
+    # their request. The drain waits for both to reach zero.
+    def inflight_inc(self):
+        with self._idle:
+            self._inflight += 1
+
+    def inflight_dec(self):
+        with self._idle:
+            self._inflight -= 1
+            self._idle.notify_all()
+
+    def wait_idle(self):
+        with self._idle:
+            while self._inflight > 0:
+                self._idle.wait()
 
 
 # --- request handling ---------------------------------------------------------
@@ -300,6 +347,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         status = None
         matched_other_method = False
+        self.state.inflight_inc()
         try:
             for route_method, pattern, needs_auth, fn in self.ROUTES:
                 m = pattern.match(path)
@@ -310,6 +358,12 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if needs_auth and not self.authorized():
                     status = self.fail(401, "unauthorized")
+                    break
+                # A restart is pending: nothing new is started, but reads
+                # continue -- the CD service may be polling for precisely
+                # the result the drain is waiting on.
+                if method == "POST" and self.state.draining:
+                    status = self.fail(503, "restarting; try again shortly")
                     break
                 status = fn(self, m)
                 break
@@ -326,6 +380,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # a bug must not take the thread down silently
             log.exception("unhandled error on %s %s", method, path)
             status = self.fail(500, "internal error")
+        finally:
+            self.state.inflight_dec()
         log.info("%s %s -> %d in %.1fs", method, path, status, time.monotonic() - started)
         if method == "POST":
             self.close_connection = True
@@ -407,22 +463,93 @@ class Handler(BaseHTTPRequestHandler):
         return self.outcome_response(outcome, transform=_strip_paths)
 
 
-def _count_repos(cfg):
-    """(count, None) from `repo list`, or (0, Outcome) when it could not run.
+def _write_route(self, key, args, wall):
+    """The shape shared by update and redeploy: take the key's lock without
+    waiting, run, and let whoever sees the end release it."""
+    state = self.state
+    lock = state.lock_for(key)
+    if not lock.acquire(blocking=False):
+        return self.fail(409, "an update or redeploy is already running for '%s'" % key)
+    outcome = run_git_utils(state.cfg, args, wall, on_done=lock.release, state=state)
+    return self.outcome_response(outcome)
 
-    `repo list` takes no --output-format -- one "<key> <url>" line per repo is
-    all it prints -- so this is the one raw invocation in the file, and its
-    failure (no store, say) answers for the whole request."""
-    argv = [cfg.git_utils, "repo", "list"]
-    log.info("run: repo list")
+
+def r_update(self, m):
+    """POST /repositories/:key/update -- repo update <key> [--ref | --latest].
+
+    An empty body is a plain `repo update`, which HONOURS the record's pin;
+    `latest: true` is how the caller releases it. commit_id and tag are
+    validated here so that nothing shaped like a flag can reach an argv."""
+    key = m.group("key")
+    if not KEY_RE.match(key):
+        return self.fail(400, "invalid repo key")
+    body = self.read_body()
+    commit = _one_of(body, ("commit_id", "commit-id"))
+    tag = body.get("tag")
+    latest = body.get("latest")
+    given = [v for v in (commit, tag, latest) if v is not None]
+    if len(given) > 1:
+        raise BadRequest("give at most one of commit_id, tag, latest")
+    args = ["repo", "update", key]
+    if commit is not None:
+        if not isinstance(commit, str) or not COMMIT_RE.match(commit):
+            raise BadRequest("commit_id must be 7 to 40 lowercase hex characters")
+        args += ["--ref", commit]
+    elif tag is not None:
+        if not isinstance(tag, str) or not TAG_RE.match(tag):
+            raise BadRequest("tag must start with a letter or digit and contain only [A-Za-z0-9._/-]")
+        args += ["--ref", tag]
+    elif latest is not None:
+        if latest is not True:
+            raise BadRequest("latest must be true when given")
+        args += ["--latest"]
+    return _write_route(self, key, args, self.state.cfg.timeout_update)
+
+
+def r_redeploy(self, m):
+    """POST /repositories/:key/redeploy -- repo redeploy <key> [-i].
+
+    -t is per folder and bounds only the pull, so the wall clock is
+    locations x timeout + GRACE; the count comes from `repo folders`, whose
+    failure (an unknown key, say) answers for the whole request."""
+    key = m.group("key")
+    if not KEY_RE.match(key):
+        return self.fail(400, "invalid repo key")
+    body = self.read_body()
+    pull = _one_of(body, ("pull_images", "pull-images"))
+    if pull is not None and not isinstance(pull, bool):
+        raise BadRequest("pull_images must be true or false")
+    cfg = self.state.cfg
+    count, failed = _count_lines(cfg, ["repo", "folders", key], "repo folders")
+    if failed is not None:
+        return self.outcome_response(failed)
+    args = ["repo", "redeploy", key, "-t", str(cfg.timeout_redeploy)]
+    if pull:
+        args.append("-i")
+    return _write_route(self, key, args, cfg.timeout_redeploy * max(count, 1) + GRACE)
+
+
+def _count_lines(cfg, args, what):
+    """(count, None) from a line-per-item git-utils listing, or (0, Outcome)
+    when it could not run.
+
+    `repo list` and `repo folders` print one line per item in their plain
+    form, so these are the raw invocations in the file -- no --output-format
+    -- and a failure (no store, unknown key) answers for the whole request."""
+    argv = [cfg.git_utils] + list(args)
+    log.info("run: %s", " ".join(args))
     try:
         out = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
                              text=True, timeout=cfg.timeout + GRACE)
     except subprocess.TimeoutExpired:
-        return 0, Outcome(timed_out=True, error="repo list still running after %d s" % (cfg.timeout + GRACE))
+        return 0, Outcome(timed_out=True, error="%s still running after %d s" % (what, cfg.timeout + GRACE))
     if out.returncode != 0:
         return 0, Outcome(exit_code=out.returncode, error=_last_line(out.stderr))
     return len([l for l in out.stdout.splitlines() if l.strip()]), None
+
+
+def _count_repos(cfg):
+    return _count_lines(cfg, ["repo", "list"], "repo list")
 
 
 def _one_of(body, names):
@@ -448,10 +575,53 @@ Handler.ROUTES = [
     ("GET",  re.compile(r"^/repositories$"),                  True,  Handler.r_list),
     ("POST", re.compile(r"^/repositories/resolve$"),          True,  Handler.r_resolve),
     ("GET",  re.compile(r"^/repositories/(?P<key>[^/]+)$"),   True,  Handler.r_status),
+    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/update$"),   True, r_update),
+    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/redeploy$"), True, r_redeploy),
 ]
 
 
 # --- main ---------------------------------------------------------------------
+
+def watch_self(srv, path):
+    """Restart when this file changes on disk.
+
+    The source lives in a checkout that git-utils may well manage -- on a
+    host that deploys this repository through the CD service, an update
+    replaces server.py under the running process, and Python keeps running
+    the old code until restarted. So: poll the mtime; on a change wait for
+    WATCH_QUIET of silence (a reset writes files one at a time); then DRAIN
+    -- refuse new POSTs, keep serving GETs, wait for every request and every
+    background subprocess to finish -- and exit EXIT_RESTART for systemd.
+
+    Exiting under a running `git reset --hard` or `docker compose up` would
+    take it down with the cgroup; the wait is what prevents that."""
+    state = srv.state
+    try:
+        last = os.stat(path).st_mtime
+    except OSError:
+        log.warning("cannot stat %s; self-restart disabled", path)
+        return
+    changed_at = None
+    while True:
+        time.sleep(WATCH_POLL)
+        try:
+            now_mtime = os.stat(path).st_mtime
+        except OSError:
+            continue                       # mid-rewrite; look again
+        if now_mtime != last:
+            last = now_mtime
+            changed_at = time.monotonic()
+            log.info("%s changed; restarting after %.0fs of quiet", path, WATCH_QUIET)
+            continue
+        if changed_at is not None and time.monotonic() - changed_at >= WATCH_QUIET:
+            break
+    state.draining = True
+    log.info("draining: new POSTs refused until restart")
+    state.wait_idle()
+    state.exit_code = EXIT_RESTART
+    log.info("idle; exiting %d for systemd to restart", EXIT_RESTART)
+    srv.shutdown()                         # returns serve_forever in main
+
 
 def build_server(cfg):
     srv = ThreadingHTTPServer((cfg.bind, cfg.port), Handler)
@@ -475,11 +645,14 @@ def main():
     srv = build_server(cfg)
     log.info("listening on %s:%d (%s), git-utils at %s",
              cfg.bind, srv.server_address[1], "https" if cfg.tls_cert else "http", cfg.git_utils)
+    threading.Thread(target=watch_self, args=(srv, os.path.realpath(__file__)),
+                     name="watcher", daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
-    return 0
+    srv.server_close()
+    return srv.state.exit_code
 
 
 if __name__ == "__main__":
