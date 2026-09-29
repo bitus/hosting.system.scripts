@@ -117,6 +117,55 @@ loc_path()       { jq -r --arg k "$1" --argjson i "${2:-0}" '.repositories[$k].l
 # can take --arg/--argjson rather than having values spliced into it.
 store_patch()    { local t; t="$(jq "$@" "$(store)")" && printf '%s' "$t" > "$(store)"; }
 
+# --- the HTTP service (fix 50-05) -------------------------------------------
+# The server is a plain process here: configuration goes in through the
+# environment exactly as the unit's EnvironmentFile= would put it there, and
+# GIT_UTILS points at the harness copy so it drives the script under test.
+
+HTTP_SRC="${HTTP_SRC:-$HERE/../../git-utils-http/server.py}"
+
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+
+# http_start -- start server.py in the background on a free port.
+# Reads HTTP_TOKEN and any other HTTP_* the caller exported; sets HTTP_PORT,
+# HTTP_URL, HTTP_PID and HTTP_LOG. Waits on /health, fails the suite if it
+# never comes up.
+http_start() {
+    HTTP_PORT="$(free_port)"; export HTTP_PORT
+    export HTTP_BIND=127.0.0.1
+    HTTP_LOG="$WORK/http.log"
+    local scheme=http
+    [ -z "${HTTP_TLS_CERTIFICATE:-}" ] || scheme=https
+    HTTP_URL="$scheme://127.0.0.1:$HTTP_PORT"
+    GIT_UTILS="$GU" HOME="$HOME" python3 "$HTTP_SRC" 2>"$HTTP_LOG" &
+    HTTP_PID=$!
+    local i
+    for i in $(seq 1 50); do
+        if curl -sk -o /dev/null "$HTTP_URL/health" 2>/dev/null; then return 0; fi
+        sleep 0.1
+    done
+    echo "FAIL server did not come up; log:"; cat "$HTTP_LOG"
+    FAIL=$((FAIL+1))
+    return 1
+}
+http_stop() {
+    [ -n "${HTTP_PID:-}" ] || return 0
+    kill "$HTTP_PID" 2>/dev/null; wait "$HTTP_PID" 2>/dev/null
+    HTTP_PID=""
+}
+
+# http <method> <path> [curl args...] -- one request with the right token.
+# Sets HTTP_CODE and HTTP_BODY.
+http() {
+    local method="$1" path="$2"; shift 2
+    HTTP_BODY="$(curl -sk -X "$method" -H "Authorization: Bearer $HTTP_TOKEN" \
+        -o - -w '\n%{http_code}' "$@" "$HTTP_URL$path")"
+    HTTP_CODE="${HTTP_BODY##*$'\n'}"
+    HTTP_BODY="${HTTP_BODY%$'\n'*}"
+}
+# hj <jq filter> -- read the last response body
+hj() { printf '%s' "$HTTP_BODY" | jq -r "$1" 2>/dev/null; }
+
 # --- git fixtures ----------------------------------------------------------
 
 git_global_setup() {
