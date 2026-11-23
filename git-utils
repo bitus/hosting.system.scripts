@@ -258,6 +258,7 @@ fold'
 readonly PLAIN_ID='.id'
 readonly PLAIN_ID_PATH='.[] | "\(.id) \(.path)"'
 readonly PLAIN_LOG='.lines[] | "\(.timestamp) \(.service) \(.text)"'
+readonly PLAIN_PATH='.path'
 readonly PLAIN_PATH_STATUS='.locations[] | "\(.path) - \(.status.status)" + (if (.status.description // "") == "" then "" else " - \(.status.description)" end)'
 
 readonly OUTPUT_FORMAT_DEFAULT="plain"
@@ -985,6 +986,32 @@ repos_locations_add() {
     printf '%s' "$tmp" | atomic_write "$REPOS_FILE" 600
 }
 
+# repos_locations_move <key> <old> <new> -- <old> becomes <new> in one record.
+#
+# When <old> is no longer listed -- a concurrent `validate --fix` prunes
+# locations whose folder is gone, and for a moment that is exactly what a
+# folder being moved looks like -- <new> is added instead. The entry is
+# rewritten in place rather than dropped and re-made, so anything a later
+# schema keeps beside `path` moves with it. unique_by also SORTS, as
+# repos_locations_add does: a move can change a location's index.
+#
+# A record that has vanished is a failure, not something to create: the
+# `|=` below would otherwise bring into being a record with nothing in it
+# but locations. Returns 1 without writing.
+repos_locations_move() {
+    local tmp
+    tmp="$(jq --arg k "$1" --arg o "$2" --arg n "$3" '
+        if (.repositories | has($k)) | not then error("no such record") else . end
+        | .repositories[$k].locations |= (
+              (. // [])
+              | if any(.[]; .path == $o)
+                then map(if .path == $o then .path = $n else . end)
+                else . + [{path: $n}] end
+              | unique_by(.path))' \
+        "$REPOS_FILE" 2>/dev/null)" || return 1
+    printf '%s' "$tmp" | atomic_write "$REPOS_FILE" 600
+}
+
 # repos_get_images <key>
 # Prints the stored `images` value: the compact JSON array if the field is
 # present, or the literal string "null" if absent. The null/array
@@ -1278,6 +1305,28 @@ docker_daemon_ok()  { run_bounded docker info >/dev/null 2>&1; }
 compose_running() {
     local loc="$1" out
     out="$(cd "$loc" && run_bounded docker compose ps --status running -q)" || return 2
+    [ -n "$out" ]
+}
+
+# compose_has_containers <loc> -- does this project have ANY container?
+#
+#   0  yes, running or not
+#   1  none
+#   2  could not determine (no docker, daemon down, timeout, unparseable project)
+#
+# Not compose_running, and the difference is the whole point (fix 50-06): a
+# STOPPED container still carries the absolute bind-mount paths it was
+# created with. After the folder is moved, `docker compose start` exits 0
+# and docker recreates the old path, empty and owned by root, for the
+# container to write into (verified). Only `down` removes the containers.
+#
+# The wildcard profile is kept although a plain `ps -a` on Compose 5.5 lists
+# a profiled service's container too: one spelling for every compose call
+# in this fix, and older Compose versions are not verified.
+compose_has_containers() {
+    local out
+    docker_available || return 2
+    out="$(cd "$1" && run_bounded docker compose --profile "$COMPOSE_PROFILE_WILDCARD" ps -a -q)" || return 2
     [ -n "$out" ]
 }
 
@@ -3924,6 +3973,239 @@ cmd_folder_log() {
     render_output "$doc" "$PLAIN_LOG"
 }
 
+# --- folder move (fix 50-06) -------------------------------------------------
+
+# fm_is_submodule <folder> -- 0 for a submodule checkout.
+#
+# A submodule's `.git` is a file, like a linked worktree's, but it points
+# into its superproject's .git/modules by a RELATIVE path and `git worktree
+# repair` does not know it. A non-empty superproject is the test (verified
+# against a main worktree, a linked one and a submodule).
+fm_is_submodule() {
+    local sup
+    sup="$(git -C "$1" rev-parse --show-superproject-working-tree 2>/dev/null)" || return 1
+    [ -n "$sup" ]
+}
+
+# fm_needs_repair <folder> -- 0 when moving it breaks git's worktree links.
+#
+# Linked worktrees store absolute paths in BOTH directions. Either this is a
+# linked one (`.git` is a file) or it is a main worktree that has some.
+fm_needs_repair() {
+    [ ! -f "$1/.git" ] || return 0
+    [ -d "$1/.git" ] || return 1
+    local n
+    n="$(git -C "$1" worktree list --porcelain 2>/dev/null | grep -c '^worktree ')" || true
+    [ "${n:-0}" -gt 1 ]
+}
+
+# fm_blocker <folder> -- prints the first path under <folder> that a
+# cross-filesystem move by this user would get wrong; nothing when there is
+# none.
+#
+# Across filesystems `mv` is a copy followed by a removal, made by an
+# ordinary user, and each clause below is one way that leaves TWO partial
+# trees (all verified on the lab VM):
+#
+#   not owned by me        the copy completes with ME as owner, then the
+#                          removal fails -- and the complete-looking copy
+#                          has the wrong owner on exactly the files a
+#                          database container needs to own
+#   unreadable             the copy stops halfway
+#   a directory I cannot   the copy completes, the removal cannot unlink
+#   enter or write to      what is inside
+#
+# Symlinks are exempt from the readable test: -readable follows the link, so
+# a dangling one -- ordinary in a repository -- would be reported.
+fm_blocker() {
+    find "$1" \( ! -uid "$(id -u)" \
+                 -o \( ! -type l ! -readable \) \
+                 -o \( -type d \( ! -executable -o ! -writable \) \) \) \
+              -print -quit 2>/dev/null
+}
+
+# fm_mount <path> -- the mount point <path> lives on.
+fm_mount() { df --output=target -- "$1" 2>/dev/null | tail -n 1; }
+
+# cmd_folder_move <path> <target_root>
+#
+# Nothing is changed until every check has passed, and the checks are in the
+# order the description lists them. After that there are exactly two things
+# to keep together -- where the folder is and where the record says it is --
+# so every failure past the move either puts the folder back or says, in so
+# many words, which of the two is where.
+cmd_folder_move() {
+    local args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) help_folder_move; exit 0 ;;
+            --output-format)
+                [ $# -ge 2 ] || die "$E_ARGS" "--output-format requires a value"
+                output_format_set "$2"; shift 2 ;;
+            --output-format=*) output_format_set "${1#*=}"; shift ;;
+            --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
+            -*) die "$E_ARGS" "unknown flag: $1" ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    [ "${#args[@]}" -eq 2 ] \
+        || die "$E_ARGS" "expected a folder and a target root: git-utils folder move <path> <target_root>"
+    # Every other folder command reads a missing path as "the current
+    # folder". Here that would turn `folder move "$UNSET" /opt/docker` into
+    # moving whatever folder the shell happens to be in.
+    [ -n "${args[0]}" ] || die "$E_ARGS" "<path> must not be empty"
+    [ -n "${args[1]}" ] || die "$E_ARGS" "<target_root> must not be empty"
+
+    precheck_common
+    precheck_store
+
+    local src root dst key
+    src="$(folder_resolve "${args[0]}")"
+    root="$(realpath -m -- "${args[1]}")"
+
+    # 1, 2 -- the folder, and the record that names it
+    [ -d "$src" ] || die "$E_NOTFOUND" "folder not found: $src"
+    key="$(repos_find_by_location "$src" || true)"
+    [ -n "$key" ] \
+        || die "$E_NOTFOUND" "not a recorded location: $src (an unregistered folder is moved with plain mv)"
+
+    # 3, 4 -- the target root
+    [ -d "$root" ] || die "$E_NOTFOUND" "target root not found, or not a folder: $root"
+    { [ -w "$root" ] && [ -x "$root" ]; } || die "$E_IO" "target root is not writable: $root"
+    # Not in the description's list, added with it in mind: taking a folder
+    # out of its parent needs write permission ON THE PARENT. On the same
+    # filesystem mv would simply fail; across filesystems it copies
+    # everything, empties the source, and only then finds it cannot remove
+    # the last directory (verified).
+    [ -w "$(dirname -- "$src")" ] \
+        || die "$E_IO" "cannot take $src out of its parent folder: $(dirname -- "$src") is not writable"
+
+    # 5, 6 -- where it would land
+    case "$root/" in
+        "$src"/*) die "$E_ARGS" "the target root is inside the folder being moved: $root" ;;
+    esac
+    dst="${root%/}/$(basename -- "$src")"
+    [ "$dst" != "$src" ] || die "$E_EXISTS" "$src is already in $root"
+    # -L as well: a dangling symlink at the destination is still in the way.
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        die "$E_EXISTS" "destination already exists: $dst"
+    fi
+
+    # 7 -- a submodule has no repair; refuse before anything moves
+    ! fm_is_submodule "$src" \
+        || die "$E_GITFOLDER" "$src is a submodule checkout and cannot be moved on its own; move its superproject"
+
+    # The store, before anything moves. The write happens AFTER the move, and
+    # a store that plainly cannot be written must not cost a move and a move
+    # back. atomic_write needs the directory, not the file.
+    { store_lock_writable && [ -w "$(dirname -- "$REPOS_FILE")" ]; } \
+        || die "$E_IO" "the store is not writable: $REPOS_FILE"
+
+    # 8 -- the compose project. A folder with no compose file is not one, and
+    # docker is never asked about it.
+    if images_is_compose_project "$src"; then
+        local crc=0
+        deadline_set "$STATUS_TIMEOUT_DEFAULT"
+        compose_has_containers "$src" || crc=$?
+        # Cleared HERE, before the move and on every path to it: run_bounded
+        # must never be able to reach mv. A copy killed halfway is the
+        # outcome all of these checks exist to prevent.
+        deadline_clear
+        case "$crc" in
+            1) ;;
+            0) die "$E_NOTDOWN" "the compose project in $src still has containers; run 'docker compose down' there first ('stop' is not enough)" ;;
+            *) die "$E_PRECHECK" "cannot determine whether the compose project in $src has containers (docker missing or unreachable, the compose file unreadable, or no answer within ${STATUS_TIMEOUT_DEFAULT}s)" ;;
+        esac
+    fi
+
+    # 9 -- crossing filesystems. Root is exempt: its copy keeps owners.
+    #
+    # "Crossing" is decided by the device number AND the mount point, because
+    # neither is enough alone. Two mounts of one filesystem -- a bind mount --
+    # share a device number, yet rename(2) between them fails with EXDEV and
+    # mv falls back to a copy (verified by inode). Two btrfs subvolumes share
+    # a mount point and differ in device. When the mount point cannot be
+    # read, the move is treated as a copy: the stricter answer costs a check.
+    local cross=0 sdev rdev smnt rmnt bad
+    sdev="$(stat -c %d -- "$src")"  || die "$E_IO" "cannot examine $src"
+    rdev="$(stat -c %d -- "$root")" || die "$E_IO" "cannot examine $root"
+    smnt="$(fm_mount "$src")"  || smnt=""
+    rmnt="$(fm_mount "$root")" || rmnt=""
+    if [ "$sdev" != "$rdev" ] || [ -z "$smnt" ] || [ "$smnt" != "$rmnt" ]; then cross=1; fi
+    if [ "$cross" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+        bad="$(fm_blocker "$src")" || die "$E_IO" "cannot examine $src"
+        if [ -n "$bad" ]; then
+            printf 'error: %s is on another filesystem or mount, and this account cannot move all of %s there intact.\n' "$root" "$src" >&2
+            printf '       First path in the way: %s\n' "$bad" >&2
+            printf '       (not owned by %s, not readable, or a folder that cannot be entered or written to)\n' "$(id -un)" >&2
+            printf '       By hand:  sudo mv -T -- %q %q\n' "$src" "$dst" >&2
+            printf '                 git-utils validate --fix    # drops the dead location\n' >&2
+            printf '                 git-utils folder adopt %q\n' "$dst" >&2
+            exit "$E_IO"
+        fi
+    fi
+
+    # Captured before the move: afterwards git may not be able to answer.
+    local repair=0
+    ! fm_needs_repair "$src" || repair=1
+
+    # --- the move ------------------------------------------------------------
+    # -T so the folder is never moved INSIDE a destination that appeared in
+    # the meantime. It is not the guard against an existing destination --
+    # check 6 is: -T refuses a file or a non-empty directory but silently
+    # replaces an empty one (verified). -n is worse than useless: onto an
+    # empty directory it reports success having moved nothing.
+    [ "$cross" -eq 0 ] \
+        || printf 'note: %s is on another filesystem or mount; this is a copy and may take a while\n' "$root" >&2
+    if ! mv -T -- "$src" "$dst" >&2; then
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            # Only reachable across filesystems. Do NOT call the destination
+            # partial: mv removes the source after a complete copy, so which
+            # of the two is whole depends on which step failed.
+            die "$E_IO" "could not move $src to $dst, and both now exist. mv removes the source only after a complete copy: if $src still has all of its content, $dst is a partial copy to remove; otherwise compare the two before removing either. The record still says $src"
+        fi
+        die "$E_IO" "could not move $src to $dst; nothing was changed"
+    fi
+
+    # --- the record ----------------------------------------------------------
+    # The SOFT lock: store_lock dies, and a die here would leave the folder in
+    # one place and the record in the other with nobody left to put it back.
+    # The lock is taken for the write only, never across the move -- writers
+    # wait LOCK_WAIT and then fail, and a copy can take minutes.
+    local wrote=0
+    if store_lock_soft; then
+        if repos_locations_move "$key" "$src" "$dst"; then wrote=1; fi
+        store_unlock_soft
+    fi
+    if [ "$wrote" -ne 1 ]; then
+        if mv -T -- "$dst" "$src" >&2; then
+            die "$E_IO" "could not update $REPOS_FILE (locked by another command, or no longer writable); the folder was moved back to $src"
+        fi
+        die "$E_IO" "could not update $REPOS_FILE, and could not move the folder back either: the folder is at $dst while the record still says $src. Run 'git-utils validate --fix' and then 'git-utils folder adopt $dst'"
+    fi
+
+    # --- git's own absolute paths ---------------------------------------------
+    local rc=0 st
+    st="$(status_obj 0 "Ok" "Moved")"
+    if [ "$repair" -eq 1 ]; then
+        if ! git -C "$dst" worktree repair >&2; then
+            # The folder is moved and the record is right; what is broken is
+            # git's link between worktrees, and that has a one-line remedy.
+            printf 'error: %s was moved and its record updated, but git could not repair its worktree links; run: git -C %q worktree repair\n' \
+                "$dst" "$dst" >&2
+            rc="$E_CMDOUTPUT"
+            st="$(status_obj "$E_CMDOUTPUT" "Failed" "Moved, but git worktree repair failed")"
+        fi
+    fi
+
+    # A document whenever the folder was moved -- which includes the failed
+    # repair, so that `cd "$(git-utils folder move . /opt/docker)"` still
+    # lands in the right place.
+    render_output "$(jq -nc --arg r "$key" --arg f "$src" --arg p "$dst" --argjson st "$st" \
+        '{repo: $r, from: $f, path: $p, status: $st}')" "$PLAIN_PATH"
+    exit "$rc"
+}
+
 cmd_validate() {
     local args=()
     local fix=0
@@ -4270,6 +4552,7 @@ Usage:
                        [--service <name>]... [--filter <text>] [-t <s>]
   git-utils folder validate [<path>] [-c <check>]
   git-utils folder adopt [<path>] [-n <id>]
+  git-utils folder move <path> <target_root>
 
   git-utils validate [--fix]
 
@@ -4599,6 +4882,57 @@ the result is then an empty list, not an error.
 EOF
 }
 
+help_folder_move() {
+    cat << 'EOF'
+git-utils folder move <path> <target_root> [--output-format json|text|yaml|plain]
+
+Moves a recorded checkout into another parent folder and updates its record.
+Both arguments are required. The folder keeps its name: the destination is
+always <target_root>/<name of path>. That is deliberate -- compose derives
+the project name from the folder name, so keeping it is what keeps the
+project's volumes and networks attached.
+
+  git-utils folder move . /opt/docker
+  git-utils folder move ~/docker/my_repo /opt/docker
+  cd "$(git-utils folder move . /opt/docker)"
+
+Nothing is changed unless every check passes:
+
+  * <path> is a folder some record lists; <target_root> is a writable folder
+    that is not inside it, and nothing exists at the destination
+  * a compose project has NO containers, running or stopped. Run
+    'docker compose down' first; 'stop' is not enough -- a stopped container
+    keeps the old absolute paths, and starting it after the move makes docker
+    recreate the old folder, empty and owned by root
+  * when the target is on another filesystem or mount the move is a copy: everything
+    in the folder must be owned by you, readable, and in folders you can
+    write to. Otherwise the message gives the 'sudo mv' route
+  * a submodule checkout is refused; move its superproject
+
+The containers are not stopped or started for you: 'down', move, 'up -d'.
+
+What a move cannot fix: bind mounts written as ABSOLUTE paths in a compose
+file or .env still name the old folder. Relative ones (./data) follow it.
+A shell whose working directory was the folder is left in a path that no
+longer exists -- hence the plain output, which is the new path alone.
+
+The record is updated after the move; if that fails the folder is moved
+back. Linked git worktrees are repaired with 'git worktree repair'. A
+location's index in 'repo folders' can change, since locations are sorted.
+
+  0   moved, record updated
+  1   could not determine whether the compose project has containers
+  2   wrong number of arguments; the target root is inside the folder
+  3   target root or store not writable; content that cannot be moved
+      intact across filesystems; mv failed; the record could not be updated
+  4   the destination already exists
+  5   the folder or the target root is missing; the folder is not recorded
+  6   a submodule checkout
+  10  moved and recorded, but 'git worktree repair' failed
+  17  the compose project still has containers
+EOF
+}
+
 help_setup() {
     cat << 'EOF'
 git-utils setup [-o|--default-org <org>] [-b|--default-branch <branch>]
@@ -4876,6 +5210,7 @@ main() {
                 status) shift; cmd_folder_status "$@" ;;
                 log|logs) shift; cmd_folder_log "$@" ;;
                 adopt) shift; cmd_folder_adopt "$@" ;;
+                move) shift; cmd_folder_move "$@" ;;
                 validate) shift; cmd_folder_validate "$@" ;;
                 *)
                     help_main
