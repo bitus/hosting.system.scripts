@@ -3330,6 +3330,28 @@ cmd_file() {
 
 # --- setup -----------------------------------------------------------------
 
+# symlink_dangling <link> <sudo> -- 0 when <link> is a symlink whose target is
+# gone. <sudo> is the caller's $SUDO: "" or "sudo". The same helper, for the
+# same reason, as in git-utils (fix 50-06).
+#
+# `[ -e link ]` is ALSO false when the target merely cannot be reached by the
+# current user -- a script under another account's 0700 home -- so when the
+# caller is using sudo the question is asked as root. sudo exits 1 both when
+# the test is false and when sudo itself could not run, so `test -L`, already
+# known to be true, goes first as the control: a sudo that cannot answer
+# means "not known to be dangling", and the link is left alone.
+symlink_dangling() {
+    local link="$1" sudo_cmd="${2:-}"
+    [ -L "$link" ] || return 1
+    if [ -z "$sudo_cmd" ]; then
+        [ ! -e "$link" ]
+        return
+    fi
+    # No `-n`: like every other sudo call in setup, this one may prompt.
+    "$sudo_cmd" test -L "$link" 2>/dev/null || return 1
+    ! "$sudo_cmd" test -e "$link" 2>/dev/null
+}
+
 cmd_setup() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -3366,7 +3388,18 @@ cmd_setup() {
     if [ -e "$link" ] || [ -L "$link" ]; then
         local target
         target="$(readlink -f "$link" 2>/dev/null || true)"
-        if [ -n "$target" ] && [ "$target" != "$SELF" ]; then
+        if symlink_dangling "$link" "$SUDO"; then
+            # A symlink to a script that EXISTS elsewhere may belong to
+            # another checkout and is not setup's to replace. One whose
+            # target is gone belongs to nothing -- and leaving it is what
+            # made "re-run setup" unable to repair a moved checkout.
+            # `readlink`, not `readlink -f`: the latter prints nothing once
+            # more than the last path component is missing.
+            target="$(readlink "$link" 2>/dev/null || true)"
+            # shellcheck disable=SC2086  # $SUDO is deliberately unquoted: empty means "no prefix"
+            $SUDO ln -sfn "$SELF" "$link" || die "$E_IO" "failed to repoint the symlink $link"
+            info "$link pointed at ${target:-?}, which no longer exists; repointed at $SELF"
+        elif [ -n "$target" ] && [ "$target" != "$SELF" ]; then
             # Naming the real target matters: a symlink left over from another
             # checkout is the other way this failure looks like "setup does
             # not help".
@@ -3657,6 +3690,10 @@ system-setup setup
 
 Installs system-setup as a symlink in /usr/local/sbin (or /usr/sbin), adds
 that folder to PATH in ~/.bashrc, and sources command-shortcuts from there.
+
+An existing symlink that points at another script is reported and left
+alone. One whose target no longer exists is repointed here - which is how
+re-running setup repairs a checkout that was moved.
 
 It also sources command-shortcuts-custom from the same folder, for shortcuts
 specific to this host. That file is git-untracked and need not exist yet - the

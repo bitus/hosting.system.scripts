@@ -117,12 +117,12 @@ for cmd_args in "repo folders rt1" "repo info rt1" "folder validate $WORK/co" "f
 done
 
 echo "=== the error-code space has no accidental collisions ==="
-CODES="$(gu_eval 'printf "%s %s %s %s %s %s %s %s %s %s %s %s %s" \
+CODES="$(gu_eval 'printf "%s %s %s %s %s %s %s %s %s %s %s %s %s %s" \
     "$E_OK" "$E_PRECHECK" "$E_ARGS" "$E_IO" "$E_EXISTS" "$E_NOTFOUND" \
     "$E_GITFOLDER" "$E_MISMATCH" "$E_CMDOUTPUT" "$E_NOCOMPOSE" \
-    "$E_NOTRUNNING" "$E_IMAGE" "$E_NOUPDATE"')"
-check "thirteen codes, all distinct" \
-    "$( [ "$(echo "$CODES" | tr ' ' '\n' | sort -u | wc -l)" -eq 13 ] && echo 1 || echo 0 )"
+    "$E_NOTRUNNING" "$E_NOTDOWN" "$E_IMAGE" "$E_NOUPDATE"')"
+check "fourteen codes, all distinct" \
+    "$( [ "$(echo "$CODES" | tr ' ' '\n' | sort -u | wc -l)" -eq 14 ] && echo 1 || echo 0 )"
 check "none collides with E_DBFORMAT" \
     "$( echo "$CODES" | tr ' ' '\n' | grep -qx 90 && echo 0 || echo 1 )"
 check "none collides with timeout(1)'s 124" \

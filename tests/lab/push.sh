@@ -43,4 +43,11 @@ scp "${LAB_SSH_OPTS[@]}" -q \
 tar -C "$REPO_ROOT" -czf - .git \
     | ssh "${LAB_SSH_OPTS[@]}" "$LAB_HOST" "tar -xzf - -C '$LAB_REMOTE_DIR'"
 
+# And the two dotfiles git reads from the WORK TREE, not from .git. With the
+# repository there but .gitignore missing, `git check-ignore` answers "not
+# ignored" for everything, and system-setup's B18 -- which stopped skipping
+# itself the day .git started being pushed -- fails on a file that is in
+# fact ignored.
+scp "${LAB_SSH_OPTS[@]}" -q "$REPO_ROOT/.gitignore" "$REPO_ROOT/.gitattributes" "$LAB_HOST:$LAB_REMOTE_DIR/"
+
 printf 'pushed to %s:%s\n' "$LAB_HOST" "$LAB_REMOTE_DIR"

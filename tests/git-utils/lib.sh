@@ -31,6 +31,51 @@ gu_init() {
     # business, and that suite removes this one first.
     seed_http_off
     GU="$WORK/git-utils"
+    # Every suite, not only the ones known to run `setup`: the guard is a
+    # no-op when nothing changed, and a suite that starts calling setup later
+    # is then covered without anyone remembering to add it. A suite that
+    # installs its own EXIT trap replaces this one and must call
+    # sbin_restore itself.
+    sbin_save
+    trap sbin_restore EXIT
+}
+
+# sbin_save / sbin_restore -- the host's own sbin symlinks, put back as found.
+#
+# `setup` writes /usr/local/sbin/git-utils, and the script under test lives
+# in a folder the harness deletes. Without this, every suite that runs
+# `setup` leaves the host with a symlink into a directory that is gone --
+# suite 29 left the lab VM exactly that way for two months (fix 50-06).
+#
+# Three states per link, because "not a symlink" is not "absent": a regular
+# file there was never ours and is never touched.
+SBIN_DIR=/usr/local/sbin
+declare -A SBIN_SAVED=()
+sbin_state() {
+    if [ -L "$SBIN_DIR/$1" ]; then printf 'link:%s' "$(readlink "$SBIN_DIR/$1")"
+    elif [ -e "$SBIN_DIR/$1" ]; then printf 'other'
+    else printf 'absent'
+    fi
+}
+sbin_save() {
+    local t
+    for t in git-utils system-setup; do SBIN_SAVED[$t]="$(sbin_state "$t")"; done
+}
+sbin_restore() {
+    local t s=""
+    for t in "${!SBIN_SAVED[@]}"; do
+        [ "$(sbin_state "$t")" != "${SBIN_SAVED[$t]}" ] || continue
+        # Undoing what setup did with root needs root. Where there is none,
+        # setup could not have changed the link either.
+        if [ ! -w "$SBIN_DIR" ]; then
+            sudo -n true 2>/dev/null || return 0
+            s="sudo"
+        fi
+        case "${SBIN_SAVED[$t]}" in
+            link:*) $s ln -sfn "${SBIN_SAVED[$t]#link:}" "$SBIN_DIR/$t" ;;
+            absent) $s rm -f "$SBIN_DIR/$t" ;;
+        esac
+    done
 }
 
 # seed_http_off -- the service data folder with the service switched OFF.

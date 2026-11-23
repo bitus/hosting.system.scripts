@@ -11,7 +11,7 @@ readonly E_OK=0 E_PRECHECK=1 E_ARGS=2 E_IO=3 E_EXISTS=4 E_NOTFOUND=5
 # shellcheck disable=SC2034  # E_GITFOLDER/E_MISMATCH/E_CMDOUTPUT land with the commands that raise them
 readonly E_GITFOLDER=6 E_MISMATCH=8 E_CMDOUTPUT=10 E_DBFORMAT=90
 # shellcheck disable=SC2034  # the docker codes land with the commands added by fix 50-04
-readonly E_NOCOMPOSE=14 E_NOTRUNNING=16 E_IMAGE=18 E_NOUPDATE=22
+readonly E_NOCOMPOSE=14 E_NOTRUNNING=16 E_NOTDOWN=17 E_IMAGE=18 E_NOUPDATE=22
 
 # What timeout(1) returns when it kills the command it wrapped. Mapped to a
 # domain code by every caller -- a bare 124 tells the user nothing.
@@ -317,6 +317,31 @@ block_delete() {
 
     chmod "$mode" "$tmp"
     mv "$tmp" "$file"
+}
+
+# symlink_dangling <link> <sudo> -- 0 when <link> is a symlink whose target is
+# gone. <sudo> is the caller's $SUDO: "" or "sudo".
+#
+# `[ -e link ]` is ALSO false when the target merely cannot be reached by the
+# current user -- a script under another account's 0700 home. Decided as that
+# user, a live symlink into someone else's checkout would look dead and be
+# repointed. So when the caller is using sudo the question is asked as root,
+# which cannot be fooled that way (fix 50-06).
+#
+# sudo exits 1 both when the test is false and when sudo itself could not
+# run, so `test -L` -- already known to be true -- goes first as the control:
+# only a sudo that answers that one correctly is believed about `-e`. A sudo
+# that cannot answer means "not known to be dangling", and the link is left.
+symlink_dangling() {
+    local link="$1" sudo_cmd="${2:-}"
+    [ -L "$link" ] || return 1
+    if [ -z "$sudo_cmd" ]; then
+        [ ! -e "$link" ]
+        return
+    fi
+    # No `-n`: like every other sudo call in setup, this one may prompt.
+    "$sudo_cmd" test -L "$link" 2>/dev/null || return 1
+    ! "$sudo_cmd" test -e "$link" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -2213,6 +2238,15 @@ cmd_setup() {
         existing="$(realpath -m "$sbin/git-utils" 2>/dev/null || printf '')"
         if [ "$existing" = "$self" ]; then
             warn "$sbin/git-utils already points here, leaving it"
+        elif symlink_dangling "$sbin/git-utils" "$SUDO"; then
+            # A symlink to a script that EXISTS elsewhere may belong to
+            # another checkout and is not setup's to replace. One whose
+            # target is gone belongs to nothing -- and leaving it is what
+            # made "re-run setup" unable to repair a moved checkout.
+            # shellcheck disable=SC2086  # $SUDO is deliberately unquoted: empty means "no prefix"
+            $SUDO ln -sfn "$self" "$sbin/git-utils" \
+                || die "$E_IO" "cannot repoint $sbin/git-utils at $self"
+            info "$sbin/git-utils pointed at '${existing:-?}', which no longer exists; repointed at $self"
         else
             warn "$sbin/git-utils already exists and points at '${existing:-?}', not '$self'; leaving it"
         fi
@@ -3858,14 +3892,17 @@ cmd_repo_folders() {
         [ "${#args[@]}" -eq 0 ] || die "$E_ARGS" "--all takes no repo argument"
         # to_entries keeps the store's key order, and locations[] keeps
         # theirs, so the listing is stable between runs.
+        # index restarts with each repo: it is a position among ONE record's
+        # locations, which is how the HTTP service addresses a folder.
         doc="$(jq -c '[.repositories | to_entries[] | .key as $k
-                       | .value.locations[]? | {id: $k, path: .path}]' "$REPOS_FILE")"
+                       | (.value.locations // []) | to_entries[]
+                       | {index: .key, id: $k, path: .value.path}]' "$REPOS_FILE")"
     else
         [ "${#args[@]}" -eq 1 ] || die "$E_ARGS" "this command needs a repo key or full repo name, or --all"
         resolve_repo_target "${args[0]}"
         repos_resolve
-        doc="$(jq -c --arg k "$REC_KEY" '[.repositories[$k].locations[]?
-                       | {id: $k, path: .path}]' "$REPOS_FILE")"
+        doc="$(jq -c --arg k "$REC_KEY" '[(.repositories[$k].locations // []) | to_entries[]
+                       | {index: .key, id: $k, path: .value.path}]' "$REPOS_FILE")"
     fi
 
     # An existing repo with no locations is an empty array and exit 0.
@@ -4220,6 +4257,10 @@ git-utils setup [-o|--default-org <org>] [-b|--default-branch <branch>]
 Installs git-utils as a symlink in /usr/local/sbin (or /usr/sbin) and
 configures GH_DEFAULT_ORG / GH_DEFAULT_BRANCH in ~/.bashrc.
 
+An existing symlink that points at another script is reported and left
+alone. One whose target no longer exists is repointed here -- which is how
+re-running setup repairs a checkout that was moved.
+
 A store left at ~/.repositories.json by an older git-utils is moved to
 ~/.config/git-utils/repositories.json, backups included. A store at both
 locations is an error: delete the stale one by hand and run setup again.
@@ -4393,6 +4434,11 @@ The plain form is 'id path', one per line. A repo key cannot contain a
 space but a path can, so split on the FIRST space:
 
   git-utils repo folders --all | while read -r id path; do ...; done
+
+The json, text and yaml forms also carry 'index': the location's zero-based
+position among its own repo's locations (it restarts for each repo under
+--all). Locations are kept sorted by path, so an index is a position, not an
+identity -- a clone, a move or validate --fix can shift it.
 
 A repo with no locations prints nothing and exits 0.
 EOF

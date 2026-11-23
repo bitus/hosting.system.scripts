@@ -33,8 +33,8 @@ run 0 "add rf3 (never cloned)" repo add rforg3/rfrepo3/main -n rf3
 echo "=== one repo ==="
 run 0 "by key -> 0" repo folders rf1 --output-format json
 check "two entries" "$( printf '%s' "$LAST_OUT" | jq -e 'length == 2' >/dev/null 2>&1 && echo 1 || echo 0 )"
-check "each entry is {id, path}" \
-    "$( printf '%s' "$LAST_OUT" | jq -e 'all(keys_unsorted == ["id","path"])' >/dev/null 2>&1 && echo 1 || echo 0 )"
+check "each entry is {index, id, path}" \
+    "$( printf '%s' "$LAST_OUT" | jq -e 'all(keys_unsorted == ["index","id","path"])' >/dev/null 2>&1 && echo 1 || echo 0 )"
 check "id is the store key" \
     "$( printf '%s' "$LAST_OUT" | jq -e 'all(.id == "rf1")' >/dev/null 2>&1 && echo 1 || echo 0 )"
 check "paths are the clone destinations" \
@@ -42,6 +42,13 @@ check "paths are the clone destinations" \
 check "location order is preserved" \
     "$( printf '%s' "$LAST_OUT" | jq -e --arg a "$WORK/a" '.[0].path == $a' >/dev/null 2>&1 && echo 1 || echo 0 )"
 
+check "87: index is the position, zero-based" \
+    "$( printf '%s' "$LAST_OUT" | jq -e '[.[].index] == [0,1]' >/dev/null 2>&1 && echo 1 || echo 0 )"
+check "87: and a number, not a string" \
+    "$( printf '%s' "$LAST_OUT" | jq -e 'all(.index | type == "number")' >/dev/null 2>&1 && echo 1 || echo 0 )"
+run 0 "89: plain form" repo folders rf1
+check "89: plain is still 'id path' and nothing else" \
+    "$( [ "$LAST_OUT" = "rf1 $WORK/a"$'\n'"rf1 $WORK/b" ] && echo 1 || echo 0 )"
 run 0 "by full name -> 0" repo folders rforg/rfrepo/main --output-format json
 check "full name gives the same answer" \
     "$( printf '%s' "$LAST_OUT" | jq -e 'length == 2 and all(.id == "rf1")' >/dev/null 2>&1 && echo 1 || echo 0 )"
@@ -56,6 +63,9 @@ check "rf2 contributes one" \
     "$( printf '%s' "$LAST_OUT" | jq -e '[.[] | select(.id == "rf2")] | length == 1' >/dev/null 2>&1 && echo 1 || echo 0 )"
 check "rf3 contributes none, and is simply absent" \
     "$( printf '%s' "$LAST_OUT" | jq -e '[.[] | select(.id == "rf3")] | length == 0' >/dev/null 2>&1 && echo 1 || echo 0 )"
+check "88: the index restarts with each repo" \
+    "$( printf '%s' "$LAST_OUT" | jq -e '([.[] | select(.id == "rf1") | .index] == [0,1])
+                                        and ([.[] | select(.id == "rf2") | .index] == [0])' >/dev/null 2>&1 && echo 1 || echo 0 )"
 run 0 "-a short form" repo folders -a --output-format json
 
 echo "=== a repo with no locations is empty, not an error ==="
@@ -109,7 +119,8 @@ run 0 "json" repo folders rf1 --output-format json
 check "valid json" "$( printf '%s' "$LAST_OUT" | jq empty >/dev/null 2>&1 && echo 1 || echo 0 )"
 run 0 "text" repo folders rf1 --output-format text
 check "text is yaml, not the plain line form" \
-    "$( printf '%s' "$LAST_OUT" | grep -q '^- id: rf1$' && echo 1 || echo 0 )"
+    "$( printf '%s' "$LAST_OUT" | grep -q '^  id: rf1$' && echo 1 || echo 0 )"
+check "87: and text carries the index too, as the first key"     "$( printf '%s' "$LAST_OUT" | grep -q '^- index: 0$' && echo 1 || echo 0 )"
 run 0 "yaml matches text" repo folders rf1 --output-format yaml
 YML="$LAST_OUT"
 run 0 "text again" repo folders rf1 --output-format text

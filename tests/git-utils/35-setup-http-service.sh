@@ -30,6 +30,8 @@ fi
 cleanup() {
     sudo systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
     sudo rm -f "$UNIT_PATH"; sudo systemctl daemon-reload
+    # this trap replaces the harness's own, so the sbin guard is called here
+    sbin_restore
 }
 trap cleanup EXIT
 cleanup                                        # a leftover from an earlier failed run
