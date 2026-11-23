@@ -3,7 +3,7 @@
 #
 # Each suite sources this, sets WORK to a disposable directory, and calls
 # gu_init. HOME is pointed at a temp dir so the real ~/.ssh and
-# ~/.repositories.json are never touched.
+# ~/.config/git-utils are never touched.
 #
 # Override the script under test with GU_SRC=/path/to/git-utils.
 
@@ -22,7 +22,30 @@ gu_init() {
     cp "$GU_SRC" "$WORK/git-utils"
     chmod +x "$WORK/git-utils"
     export HOME="$WORK/home"
+    # The store resolves through XDG_CONFIG_HOME when it is set, and on a
+    # developer's shell it may well be -- pointing every suite at the real
+    # config directory. Unset, so HOME alone decides.
+    unset XDG_CONFIG_HOME
+    # Suites seed the store by writing to $(store) directly, which needs the
+    # directory to exist; the script creating it on its own is suite 29's
+    # business, and that suite removes this one first.
+    seed_http_off
     GU="$WORK/git-utils"
+}
+
+# seed_http_off -- the service data folder with the service switched OFF.
+#
+# Without this a fresh $HOME means HTTP_SERVICE=yes, and every suite that
+# calls `setup` on the lab VM would install a real systemd unit pointing at
+# a folder the harness deletes a second later. Honours XDG_CONFIG_HOME so a
+# suite that sets it can seed the same way. The service suite overrides
+# this to yes for the install path and puts it back to remove the unit.
+seed_http_off() {
+    local dir="${XDG_CONFIG_HOME:-$HOME/.config}/git-utils"
+    mkdir -p "$dir/service"
+    chmod 700 "$dir" "$dir/service"
+    printf 'HTTP_SERVICE=no\n' > "$dir/service/.env"
+    chmod 600 "$dir/service/.env"
 }
 
 # run <expected_code> <description> -- <args...>
@@ -95,7 +118,9 @@ EOF
 # The harness reaches into the store's internal structure, so these follow the
 # schema-1.1 layout (records live under .repositories).
 
-store() { printf '%s' "$HOME/.repositories.json"; }
+store()     { printf '%s' "$HOME/.config/git-utils/repositories.json"; }
+# the pre-50-05 location, for the migration suite only
+old_store() { printf '%s' "$HOME/.repositories.json"; }
 rec_field()      { jq -r --arg k "$1" --arg f "$2" '.repositories[$k][$f]' "$(store)"; }
 rec_has()        { jq -c --arg k "$1" --arg f "$2" '.repositories[$k] | has($f)' "$(store)"; }
 rec_exists()     { jq -e --arg k "$1" '.repositories | has($k)' "$(store)" >/dev/null 2>&1; }
@@ -106,6 +131,55 @@ loc_path()       { jq -r --arg k "$1" --argjson i "${2:-0}" '.repositories[$k].l
 # store_patch <jq args...> -- all arguments are passed to jq, so a filter
 # can take --arg/--argjson rather than having values spliced into it.
 store_patch()    { local t; t="$(jq "$@" "$(store)")" && printf '%s' "$t" > "$(store)"; }
+
+# --- the HTTP service (fix 50-05) -------------------------------------------
+# The server is a plain process here: configuration goes in through the
+# environment exactly as the unit's EnvironmentFile= would put it there, and
+# GIT_UTILS points at the harness copy so it drives the script under test.
+
+HTTP_SRC="${HTTP_SRC:-$HERE/../../git-utils-http/server.py}"
+
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+
+# http_start -- start server.py in the background on a free port.
+# Reads HTTP_TOKEN and any other HTTP_* the caller exported; sets HTTP_PORT,
+# HTTP_URL, HTTP_PID and HTTP_LOG. Waits on /health, fails the suite if it
+# never comes up.
+http_start() {
+    HTTP_PORT="$(free_port)"; export HTTP_PORT
+    export HTTP_BIND=127.0.0.1
+    HTTP_LOG="$WORK/http.log"
+    local scheme=http
+    [ -z "${HTTP_TLS_CERTIFICATE:-}" ] || scheme=https
+    HTTP_URL="$scheme://127.0.0.1:$HTTP_PORT"
+    GIT_UTILS="$GU" HOME="$HOME" python3 "$HTTP_SRC" 2>"$HTTP_LOG" &
+    HTTP_PID=$!
+    local i
+    for i in $(seq 1 50); do
+        if curl -sk -o /dev/null "$HTTP_URL/health" 2>/dev/null; then return 0; fi
+        sleep 0.1
+    done
+    echo "FAIL server did not come up; log:"; cat "$HTTP_LOG"
+    FAIL=$((FAIL+1))
+    return 1
+}
+http_stop() {
+    [ -n "${HTTP_PID:-}" ] || return 0
+    kill "$HTTP_PID" 2>/dev/null; wait "$HTTP_PID" 2>/dev/null
+    HTTP_PID=""
+}
+
+# http <method> <path> [curl args...] -- one request with the right token.
+# Sets HTTP_CODE and HTTP_BODY.
+http() {
+    local method="$1" path="$2"; shift 2
+    HTTP_BODY="$(curl -sk -X "$method" -H "Authorization: Bearer $HTTP_TOKEN" \
+        -o - -w '\n%{http_code}' "$@" "$HTTP_URL$path")"
+    HTTP_CODE="${HTTP_BODY##*$'\n'}"
+    HTTP_BODY="${HTTP_BODY%$'\n'*}"
+}
+# hj <jq filter> -- read the last response body
+hj() { printf '%s' "$HTTP_BODY" | jq -r "$1" 2>/dev/null; }
 
 # --- git fixtures ----------------------------------------------------------
 

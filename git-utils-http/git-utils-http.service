@@ -1,0 +1,28 @@
+# git-utils-http -- rendered and installed by `git-utils setup`, which fills
+# in __USER__, __ENV__, __SELF__, __SERVER__ and __WORKDIR__. Never edit the
+# installed copy: re-run setup.
+
+[Unit]
+Description=git-utils HTTP service
+After=network-online.target docker.service
+Wants=network-online.target
+# Here in [Unit], not [Service]: there systemd silently ignores it, and the
+# default of five starts in ten seconds would leave a crash-looping unit
+# dead after fifty seconds.
+StartLimitIntervalSec=0
+
+[Service]
+User=__USER__
+EnvironmentFile=__ENV__
+# The script setup ran from, not the sbin symlink, so the server finds the
+# same git-utils whether or not PATH has caught up.
+Environment=GIT_UTILS=__SELF__
+WorkingDirectory=__WORKDIR__
+ExecStart=/usr/bin/python3 __SERVER__
+# The server exits 3 to ask for a restart after its own source changed;
+# a deliberate `systemctl stop` exits clean and is not fought.
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

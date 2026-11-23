@@ -25,6 +25,16 @@ scp "${LAB_SSH_OPTS[@]}" -q \
     "$REPO_ROOT"/tests/git-utils/*.sh \
     "$LAB_HOST:$LAB_REMOTE_DIR/tests/git-utils/"
 
+# The HTTP service (fix 50-05). lib.sh resolves it as
+# "$HERE/../../git-utils-http/server.py", so the folder keeps its name.
+# Regular files only: a local py_compile leaves a __pycache__ directory
+# behind, and scp without -r refuses it and aborts the whole push.
+mapfile -t HTTP_FILES < <(find "$REPO_ROOT/git-utils-http" -maxdepth 1 -type f | sort)
+ssh "${LAB_SSH_OPTS[@]}" "$LAB_HOST" "mkdir -p '$LAB_REMOTE_DIR/git-utils-http'"
+scp "${LAB_SSH_OPTS[@]}" -q \
+    "${HTTP_FILES[@]}" \
+    "$LAB_HOST:$LAB_REMOTE_DIR/git-utils-http/"
+
 # The repository's .git, so the suites that assert file modes recorded in
 # git can actually run here. 17-exec-bit reads `git ls-files -s` to prove
 # the executable bit is committed -- the fault behind fix 50-03 -- and with

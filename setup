@@ -29,6 +29,8 @@ readonly -a PACKAGES=(
     openssh-client  # ssh-keygen - git-utils
     sudo            # both
     yq              # system-setup file, YAML input
+    python3         # git-utils-http (the HTTP service)
+    openssl         # git-utils-http, its token and certificate
 )
 
 # The filesystem toolchains (xfsprogs, dosfstools, ntfs-3g) are deliberately

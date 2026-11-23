@@ -21,8 +21,14 @@ readonly TIMEOUT_EXIT=124
 readonly PULL_TIMEOUT_DEFAULT=300 STATUS_TIMEOUT_DEFAULT=60
 readonly SCHEMA_VERSION="1.1"
 readonly SCHEMA_REGEX='^[0-9]+(\.[0-9]+)?$'
-readonly REPOS_FILE="$HOME/.repositories.json"
-readonly LOCK_FILE="$HOME/.repositories.json.lock"
+# The store lives under the XDG config directory since fix 50-05. Every
+# derived path -- lock, backups, temp files -- follows REPOS_FILE, so this
+# is the only place the location is decided. The old path survives solely
+# for store_migrate, which is the one place it is ever spelled.
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/git-utils"
+readonly REPOS_FILE="$CONFIG_DIR/repositories.json"
+readonly LOCK_FILE="$REPOS_FILE.lock"
+readonly REPOS_FILE_OLD="$HOME/.repositories.json"
 readonly SSH_DIR="$HOME/.ssh"
 readonly SSH_CONFIG="$SSH_DIR/config"
 readonly BASHRC="$HOME/.bashrc"
@@ -32,12 +38,41 @@ readonly LOCK_WAIT=10
 readonly IMAGES_FILE_NAME=".images"
 readonly COMPOSE_PROFILE_WILDCARD='*'
 
+# The fetch every update runs. Four flags, each load-bearing (fix 50-05,
+# verified on git 2.47 and 2.48): --tags brings a pinned tag in; --force is
+# what makes a MOVED tag arrive -- without it git refuses ("would clobber
+# existing tag") and exits 1, so one re-tagged release upstream would fail
+# every later update, pinned or not; --prune --prune-tags drop a tag deleted
+# upstream, so folder update and folder status agree that it is gone. The
+# cost: a tag that exists only locally is pruned too.
+#
+# An array, not a string: this script runs with IFS=$'\n\t', so an unquoted
+# string would not split on the spaces.
+readonly -a FETCH_ARGS=(fetch origin --tags --force --prune --prune-tags)
+# What --ref accepts and what a pin may hold: a commit id or a tag name,
+# never something that could be read as a flag.
+readonly PIN_REGEX='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+
+# The HTTP service (fix 50-05): its data folder beside the store, the unit
+# it runs as, and the defaults setup writes into a fresh .env.
+readonly SERVICE_DIR="$CONFIG_DIR/service"
+readonly HTTP_ENV_FILE="$SERVICE_DIR/.env"
+readonly HTTP_CERT_DIR="$SERVICE_DIR/certs"
+readonly HTTP_CERT_DEFAULT="$HTTP_CERT_DIR/default_cert.pem"
+readonly HTTP_KEY_DEFAULT="$HTTP_CERT_DIR/default_cert.key"
+readonly HTTP_UNIT_NAME="git-utils-http"
+readonly HTTP_UNIT_PATH="/etc/systemd/system/$HTTP_UNIT_NAME.service"
+readonly HTTP_PORT_DEFAULT=4000 HTTP_TIMEOUT_DEFAULT=180
+readonly HTTP_TOKEN_MIN=32 HTTP_CERT_DAYS=9125
+
 declare -A DEP_PACKAGE=(
     [git]="git"
     [realpath]="coreutils"
     [jq]="jq"
     [ssh-keygen]="openssh-client"
     [yq]="yq"
+    [python3]="python3"
+    [openssl]="openssl"
 )
 
 declare -a CLEANUP_TMPFILES=()
@@ -180,6 +215,33 @@ atomic_write() {
     mv "$tmp" "$file"
 }
 
+# config_dir_ensure -- the store's directory, created on first need.
+#
+# 0700, because the store names key files and the service .env beside it
+# holds a token. mkdir -p on an existing directory is a no-op, so this is
+# safe to call from every path that is about to write there.
+config_dir_ensure() {
+    [ -d "$CONFIG_DIR" ] && return 0
+    mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR"
+}
+
+# env_get <file> <key> -- one value from a systemd-dialect environment file.
+#
+# Reproduces what EnvironmentFile= hands a process (verified on systemd 257):
+# ONE layer of matching quotes removed, nothing else touched -- a trailing
+# "# comment" is part of the value, and the last assignment of a repeated
+# key wins. Never sources the file: its dialect is not bash's, and a value
+# is data, not something to execute. Prints nothing for a missing key.
+env_get() {
+    local file="$1" key="$2" v
+    v="$(sed -n "s/^${key}=//p" "$file" | tail -n1)"
+    case "$v" in
+        \"*\") v="${v#\"}"; v="${v%\"}" ;;
+        \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf '%s' "$v"
+}
+
 block_marker_open() {
     local id="${1:-}"
     if [ -n "$id" ]; then
@@ -284,6 +346,7 @@ store_lock_writable() {
 }
 
 store_lock() {
+    config_dir_ensure || die "$E_IO" "cannot create $CONFIG_DIR"
     store_lock_writable || die "$E_IO" "cannot open lock file $LOCK_FILE"
     exec 9>"$LOCK_FILE" || die "$E_IO" "cannot open lock file $LOCK_FILE"
     flock -w "$LOCK_WAIT" 9 || die "$E_IO" "could not acquire lock on $LOCK_FILE (busy)"
@@ -297,6 +360,7 @@ store_unlock() {
 # return 1 instead of dying on failure to open or acquire the lock.
 # Used only by images_write, whose failures must never affect exit code.
 store_lock_soft() {
+    config_dir_ensure || return 1
     store_lock_writable || return 1
     exec 9>"$LOCK_FILE" || return 1
     flock -w "$LOCK_WAIT" 9 2>/dev/null || { exec 9>&-; return 1; }
@@ -362,12 +426,30 @@ precheck_store_format() {
     esac
 }
 
+# precheck_store_location -- refuse a store that has not been migrated.
+#
+# Migration is something the operator asks for (`setup`, `validate --fix`),
+# never a side effect of a read -- so every other command stops here with the
+# instruction rather than moving the file itself. The both-exist case is
+# never resolved automatically: a store recreated after a half-done migration
+# is exactly the situation where guessing loses records.
+precheck_store_location() {
+    local rc=0
+    store_migrate check || rc=$?
+    case "$rc" in
+        0) ;;
+        1) die "$E_PRECHECK" "$(store_both_message)" ;;
+        *) die "$E_PRECHECK" "the store has moved to $REPOS_FILE; run 'git-utils setup' to migrate $REPOS_FILE_OLD" ;;
+    esac
+}
+
 # precheck_store -- for commands that read an existing store.
 #
 # NOTE: `validate` must NOT call this. Inspecting and repairing an unusable
 # store is that command's entire purpose, so it calls db_format_state itself
 # and reports the result instead of dying on it.
 precheck_store() {
+    precheck_store_location
     [ -f "$REPOS_FILE" ] || die "$E_PRECHECK" "$REPOS_FILE not found; run 'git-utils repo add' first"
     precheck_store_format
 }
@@ -380,6 +462,9 @@ precheck_store() {
 # write `.repositories[id]` alongside the existing root-level records and leave
 # the file half in each layout.
 precheck_store_creatable() {
+    # An unmigrated store must be refused here too, or the first `repo add`
+    # after an upgrade would create a second store beside the old one.
+    precheck_store_location
     [ -f "$REPOS_FILE" ] || return 0
     precheck_store_format
 }
@@ -589,9 +674,45 @@ db_convert_with_backup() {
     printf '%s' "$bak"
 }
 
+store_both_message() {
+    printf 'store found at both %s and %s; delete the stale one' "$REPOS_FILE_OLD" "$REPOS_FILE"
+}
+
+# store_migrate <check|apply> -- the pre-50-05 store at ~/.repositories.json.
+#
+# Returns 0 when there is nothing to do or the move was made, 1 when a store
+# exists at BOTH locations, 2 when only the old one exists under "check",
+# and 3 when the move itself failed. Backups move with the store and lose
+# their leading dot, so they sit beside it under the name backup_path would
+# give them now; a stale old lock file is simply dropped.
+#
+# Prints nothing: `validate --fix` calls this while its document owns stdout.
+store_migrate() {
+    local mode="$1"
+    [ -f "$REPOS_FILE_OLD" ] || return 0
+    [ ! -f "$REPOS_FILE" ] || return 1
+    [ "$mode" = "apply" ] || return 2
+
+    store_lock                                   # on the NEW path
+    if ! mv "$REPOS_FILE_OLD" "$REPOS_FILE"; then
+        store_unlock
+        return 3
+    fi
+    local b name
+    for b in "$REPOS_FILE_OLD".*.bak; do
+        [ -e "$b" ] || continue
+        name="${b##*/}"
+        mv "$b" "$CONFIG_DIR/${name#.}" || warn "could not move backup $b"
+    done
+    rm -f "$REPOS_FILE_OLD.lock"
+    store_unlock
+    return 0
+}
+
 repos_all_ids() { jq -r '.repositories | keys[]' "$REPOS_FILE"; }
 
 repos_init() {
+    config_dir_ensure || die "$E_IO" "cannot create $CONFIG_DIR"
     [ -f "$REPOS_FILE" ] || jq -nc --arg v "$SCHEMA_VERSION" \
         '{schema: $v, repositories: {}}' | atomic_write "$REPOS_FILE" 600
 }
@@ -750,6 +871,57 @@ repos_get_images() {
     jq -c --arg k "$key" \
         'if (.repositories[$k] | has("images")) then .repositories[$k].images else null end' \
         "$REPOS_FILE"
+}
+
+# repos_pin_valid <key> -- the stored pinned_ref is a string matching
+# PIN_REGEX. Checked with jq rather than through repos_get_field, which
+# would render a number 3 or a null as text that passes the regex.
+repos_pin_valid() {
+    jq -e --arg k "$1" --arg re "$PIN_REGEX" \
+        '.repositories[$k].pinned_ref | type == "string" and test($re)' \
+        "$REPOS_FILE" >/dev/null 2>&1
+}
+
+# repos_pin_write <key> <ref|""> -- raw writer; the caller holds the lock.
+#
+# An empty ref DELETES the field. Absent is the only unpinned shape --
+# never null, never "" -- so a 1.1 store with no pins validates untouched
+# and no schema bump is needed for the field to exist.
+repos_pin_write() {
+    local key="$1" ref="$2" tmp
+    tmp="$(jq --arg k "$key" --arg r "$ref" --arg now "$(now_iso8601)" \
+        'if $r == "" then del(.repositories[$k].pinned_ref)
+         else .repositories[$k].pinned_ref = $r end
+         | .repositories[$k].date_updated = $now' "$REPOS_FILE")" || return 1
+    printf '%s' "$tmp" | atomic_write "$REPOS_FILE" 600
+}
+
+# repos_pin_update <key> <ref|""> -- the locked, best-effort form for repo
+# update, with images_write's contract: the git work is done and its exit
+# code stands, so a store that cannot be written warns and returns 0. A
+# no-op when the record is already in that state, so a repeated pin does
+# not churn date_updated.
+repos_pin_update() {
+    local key="$1" ref="$2" cur
+    if [ -n "$ref" ] && [[ ! "$ref" =~ $PIN_REGEX ]]; then
+        warn "not recording an invalid pin '$ref' for '$key'"
+        return 0
+    fi
+    cur="$(repos_get_field "$key" pinned_ref)"
+    [ "$cur" != "$ref" ] || return 0
+
+    store_lock_soft || { warn "could not acquire lock to update the pin for '$key'"; return 0; }
+    if ! repos_check "$key"; then
+        store_unlock_soft
+        warn "repo record '$key' no longer exists; pin not recorded"
+        return 0
+    fi
+    if ! repos_pin_write "$key" "$ref"; then
+        store_unlock_soft
+        warn "failed to write the pin for '$key'"
+        return 0
+    fi
+    store_unlock_soft
 }
 
 repos_set_images() {
@@ -1548,10 +1720,25 @@ rv_fix() {
     fi
 
     unset -f _rv_add
-    [ -n "$changed" ] || return 0
+
+    # An invalid pin cannot be repaired into a valid one -- nothing says what
+    # it should have been -- so it is dropped, which returns the record to
+    # following its branch. Removal is a separate write: repos_set_fields
+    # merges and cannot delete.
+    local drop_pin=0
+    if repos_has_field "$id" pinned_ref && ! repos_pin_valid "$id"; then drop_pin=1; fi
+
+    [ -n "$changed" ] || [ "$drop_pin" -eq 1 ] || return 0
 
     store_lock
-    if ! repos_set_fields "$id" "$patch"; then
+    if [ "$drop_pin" -eq 1 ]; then
+        if repos_pin_write "$id" ""; then
+            if [ -z "$changed" ]; then changed="pinned_ref"; else changed="$changed, pinned_ref"; fi
+        else
+            warn "failed to remove the invalid pinned_ref of '$id'"
+        fi
+    fi
+    if [ "$patch" != "{}" ] && ! repos_set_fields "$id" "$patch"; then
         store_unlock
         warn "failed to write repairs for '$id' to $REPOS_FILE"
         return 0
@@ -1603,11 +1790,17 @@ rv_run() {
             fi
         done
     fi
+    # pinned_ref is optional; when present it must be a string a pin could
+    # have produced, because folder update hands it to git as an argv.
+    local bad_pin=0
+    if repos_has_field "$id" pinned_ref && ! repos_pin_valid "$id"; then bad_pin=1; fi
     # Still-missing fields outrank a partial repair: name, org and branch have
     # nothing to be backfilled from, so a --fix run can legitimately leave the
     # record incomplete and must say so rather than claim "Fixed".
     if [ -n "$missing_str" ]; then
         s_fields="$(status_obj "$E_DBFORMAT" "Failed" "Missing fields: $missing_str")"
+    elif [ "$bad_pin" -eq 1 ]; then
+        s_fields="$(status_obj "$E_DBFORMAT" "Failed" "Invalid pinned_ref: must be a commit id or a tag name")"
     elif [ -n "$fixed" ]; then
         s_fields="$(status_obj 0 "Fixed" "Repaired: $fixed")"
     else
@@ -1687,6 +1880,28 @@ db_validate() {
     local fix="${1:-0}"
     local s_db s_schema state rc=0
 
+    # Location first, layout second: a store at the old path cannot be
+    # inspected until it is where every other command will look for it.
+    local moved="" mrc=0
+    store_migrate check || mrc=$?
+    if [ "$mrc" -eq 1 ]; then
+        s_db="$(status_obj "$E_PRECHECK" "Failed" "$(store_both_message)")"
+        jq -nc --argjson d "$s_db" '{database: $d}'
+        return 1
+    elif [ "$mrc" -eq 2 ]; then
+        if [ "$fix" != "1" ]; then
+            s_db="$(status_obj "$E_PRECHECK" "Failed" "Store is at the old location $REPOS_FILE_OLD; run --fix or 'git-utils setup'")"
+            jq -nc --argjson d "$s_db" '{database: $d}'
+            return 1
+        fi
+        if ! store_migrate apply; then
+            s_db="$(status_obj "$E_IO" "Failed" "Could not move $REPOS_FILE_OLD to $REPOS_FILE")"
+            jq -nc --argjson d "$s_db" '{database: $d}'
+            return 1
+        fi
+        moved="Moved from $REPOS_FILE_OLD"
+    fi
+
     if [ ! -f "$REPOS_FILE" ]; then
         s_db="$(status_obj "$E_NOTFOUND" "Failed" "Database file not found: $REPOS_FILE")"
         jq -nc --argjson d "$s_db" '{database: $d}'
@@ -1722,6 +1937,11 @@ db_validate() {
     else
         s_db="$(status_obj 0 "Ok")"
     fi
+    # A move is a repair too, and a run may have done both.
+    if [ -n "$moved" ]; then
+        s_db="$(jq -c --arg m "$moved" '.status = "Fixed"
+            | .description = (if .description == "" then $m else $m + "; " + .description end)' <<< "$s_db")"
+    fi
 
     if [ "$state" != "ok" ]; then
         s_schema="$(status_obj 1 "Failed" "Database schema is in invalid format or missing")"
@@ -1749,7 +1969,203 @@ db_validate() {
 }
 
 # ---------------------------------------------------------------------------
-# 16. Command implementations
+# 16. Service layer -- http_* (fix 50-05)
+# ---------------------------------------------------------------------------
+#
+# The HTTP service is git-utils-http/server.py in the checkout, run by a
+# systemd unit as the user who ran setup and configured through
+# $SERVICE_DIR/.env -- systemd's dialect, read with env_get, never sourced.
+# Whether it is installed at all is decided by HTTP_SERVICE in that file:
+# every setup run converges to the operator's intent, and a re-run for any
+# other reason can never resurrect a service someone switched off.
+
+# http_sudo -- "" as root, "sudo" otherwise. Decided per operation, not per
+# run: the symlink needs root only when sbin is unwritable, the unit always
+# does, and the never-installed removal needs neither.
+http_sudo() {
+    if [ "$(id -u)" -eq 0 ]; then printf ''; return 0; fi
+    command -v sudo >/dev/null 2>&1 \
+        || die "$E_PRECHECK" "the HTTP service's unit needs root and sudo is not available"
+    printf 'sudo'
+}
+
+# http_env_create -- a fresh .env with the defaults and a generated token.
+# The token is printed here and nowhere else: afterwards the operator reads
+# the file. Comments are on lines of their own because systemd keeps a
+# trailing "# ..." as part of the value.
+http_env_create() {
+    local token
+    token="$(openssl rand -hex 32)" || die "$E_IO" "could not generate a token"
+    { mkdir -p "$SERVICE_DIR" && chmod 700 "$SERVICE_DIR"; } \
+        || die "$E_IO" "cannot create $SERVICE_DIR"
+    cat << EOF | atomic_write "$HTTP_ENV_FILE" 600
+# git-utils-http -- read by systemd (EnvironmentFile=), not by a shell.
+# KEY=value, no export, no expansion; comments only on lines of their own.
+
+# yes|no: whether \`git-utils setup\` installs the service or removes it.
+# Absent or empty means yes. Nothing else in this file is checked under no.
+HTTP_SERVICE=yes
+
+# Interface and port. 0.0.0.0 is deliberate: the CD host is remote, and the
+# token plus TLS are the protection.
+HTTP_BIND=0.0.0.0
+HTTP_PORT=$HTTP_PORT_DEFAULT
+
+# Bearer token, generated by setup. At least $HTTP_TOKEN_MIN characters.
+HTTP_TOKEN=$token
+
+# Seconds. HTTP_TIMEOUT is passed to repo status as -t and bounds the answer
+# for the status and resolve endpoints; the two overrides bound update and
+# redeploy and default to HTTP_TIMEOUT when empty.
+HTTP_TIMEOUT=$HTTP_TIMEOUT_DEFAULT
+HTTP_TIMEOUT_UPDATE=
+HTTP_TIMEOUT_REDEPLOY=
+
+# TLS. Both set: https with this pair -- setup generates a self-signed one
+# at these default paths when they are absent; delete the certs folder and
+# re-run setup to renew. Both empty: plain http, a declared choice.
+HTTP_TLS_CERTIFICATE=$HTTP_CERT_DEFAULT
+HTTP_TLS_CERTIFICATE_KEY=$HTTP_KEY_DEFAULT
+EOF
+    info "created $HTTP_ENV_FILE"
+    info "git-utils-http: token written to $HTTP_ENV_FILE (shown once):"
+    info "  $token"
+}
+
+# http_env_validate -- the rules for a .env that is about to be installed.
+# Only ever called under HTTP_SERVICE=yes: a disabled service's
+# configuration is allowed to be broken until someone switches it on.
+http_env_validate() {
+    local v k
+    v="$(env_get "$HTTP_ENV_FILE" HTTP_PORT)"
+    if [ -n "$v" ]; then
+        case "$v" in *[!0-9]*) die "$E_PRECHECK" "HTTP_PORT in $HTTP_ENV_FILE is not a number: '$v'" ;; esac
+        if [ "$v" -lt 1 ] || [ "$v" -gt 65535 ]; then
+            die "$E_PRECHECK" "HTTP_PORT in $HTTP_ENV_FILE must be 1-65535, not $v"
+        fi
+    fi
+    v="$(env_get "$HTTP_ENV_FILE" HTTP_TOKEN)"
+    [ "${#v}" -ge "$HTTP_TOKEN_MIN" ] \
+        || die "$E_PRECHECK" "HTTP_TOKEN in $HTTP_ENV_FILE must be at least $HTTP_TOKEN_MIN characters (try: openssl rand -hex 32)"
+    for k in HTTP_TIMEOUT HTTP_TIMEOUT_UPDATE HTTP_TIMEOUT_REDEPLOY; do
+        v="$(env_get "$HTTP_ENV_FILE" "$k")"
+        [ -z "$v" ] && continue
+        case "$v" in ''|*[!0-9]*|0*) die "$E_PRECHECK" "$k in $HTTP_ENV_FILE must be a positive integer, not '$v'" ;; esac
+    done
+    local cert key
+    cert="$(env_get "$HTTP_ENV_FILE" HTTP_TLS_CERTIFICATE)"
+    key="$(env_get "$HTTP_ENV_FILE" HTTP_TLS_CERTIFICATE_KEY)"
+    # Grouped: bash gives && and || equal precedence, left to right, so the
+    # ungrouped form reads as ((A && B) || C) && D and lets one-of-two through.
+    if { [ -n "$cert" ] && [ -z "$key" ]; } || { [ -z "$cert" ] && [ -n "$key" ]; }; then
+        die "$E_PRECHECK" "HTTP_TLS_CERTIFICATE and HTTP_TLS_CERTIFICATE_KEY in $HTTP_ENV_FILE must both be set or both be empty"
+    fi
+    for v in "$cert" "$key"; do
+        [ -z "$v" ] || [ -r "$v" ] || die "$E_PRECHECK" "cannot read $v (named in $HTTP_ENV_FILE)"
+    done
+}
+
+# http_certs_create -- the self-signed pair, only when .env names the default
+# paths and they are absent. That is also the renewal: delete the folder,
+# re-run setup. SAN is the FQDN plus the LAN address when there is a default
+# route -- read from the `src` field by name, never by position, since the
+# `via ...` pair is absent on a directly-connected route and shifts every
+# field after it. Best-effort: the CD service verifies by fingerprint.
+http_certs_create() {
+    local cert key fqdn ip san
+    cert="$(env_get "$HTTP_ENV_FILE" HTTP_TLS_CERTIFICATE)"
+    key="$(env_get "$HTTP_ENV_FILE" HTTP_TLS_CERTIFICATE_KEY)"
+    [ "$cert" = "$HTTP_CERT_DEFAULT" ] && [ "$key" = "$HTTP_KEY_DEFAULT" ] || return 0
+    [ ! -f "$cert" ] || [ ! -f "$key" ] || return 0
+    { mkdir -p "$HTTP_CERT_DIR" && chmod 700 "$HTTP_CERT_DIR"; } \
+        || die "$E_IO" "cannot create $HTTP_CERT_DIR"
+    fqdn="$(hostname -f 2>/dev/null || hostname)"
+    ip="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n1)"
+    san="DNS:$fqdn"
+    [ -z "$ip" ] || san="$san,IP:$ip"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -days "$HTTP_CERT_DAYS" -subj "/CN=$fqdn" -addext "subjectAltName=$san" \
+        -keyout "$key" -out "$cert" >/dev/null 2>&1 \
+        || die "$E_IO" "could not generate a certificate in $HTTP_CERT_DIR"
+    chmod 600 "$key"
+    info "generated a self-signed certificate for $fqdn${ip:+ ($ip)}, valid $HTTP_CERT_DAYS days"
+}
+
+# http_fingerprint_print -- on every run, not only on generation: it is not
+# secret, and it is what the CD service pins.
+http_fingerprint_print() {
+    local cert fp
+    cert="$(env_get "$HTTP_ENV_FILE" HTTP_TLS_CERTIFICATE)"
+    [ -n "$cert" ] || { info "git-utils-http: TLS is off (plain http)"; return 0; }
+    fp="$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//')"
+    [ -n "$fp" ] || die "$E_IO" "cannot read the certificate $cert"
+    info "git-utils-http: certificate SHA-256 fingerprint:"
+    info "  $fp"
+}
+
+# http_unit_render <self> -- the template beside server.py, filled in.
+# GIT_UTILS is the script setup ran from, not the sbin symlink: the server
+# must find the same git-utils whether or not PATH has caught up.
+http_unit_render() {
+    local self="$1" dir tpl server
+    dir="$(dirname "$self")/git-utils-http"
+    tpl="$dir/$HTTP_UNIT_NAME.service"
+    server="$dir/server.py"
+    [ -f "$server" ] || die "$E_PRECHECK" "$server not found beside the script"
+    [ -f "$tpl" ] || die "$E_PRECHECK" "$tpl not found beside the script"
+    sed -e "s|__USER__|$(id -un)|g" -e "s|__ENV__|$HTTP_ENV_FILE|g" \
+        -e "s|__SELF__|$self|g" -e "s|__SERVER__|$server|g" -e "s|__WORKDIR__|$dir|g" "$tpl"
+}
+
+# http_unit_install <self> -- render, verify, write through sudo, and
+# `restart`: it starts a stopped unit and reloads a running one, so
+# "uninstall then install" is one idempotent verb.
+http_unit_install() {
+    local self="$1" sudo rendered tmpdir out
+    sudo="$(http_sudo)"
+    rendered="$(http_unit_render "$self")"
+    # The regression guard for StartLimitIntervalSec landing in the wrong
+    # section, where systemd ignores it and says so only here.
+    if command -v systemd-analyze >/dev/null 2>&1; then
+        tmpdir="$(mktemp -d)"
+        printf '%s\n' "$rendered" > "$tmpdir/$HTTP_UNIT_NAME.service"
+        out="$(systemd-analyze verify "$tmpdir/$HTTP_UNIT_NAME.service" 2>&1)" || true
+        rm -rf "$tmpdir"
+        [ -z "$out" ] || die "$E_PRECHECK" "the rendered unit failed verification: $out"
+    fi
+    # shellcheck disable=SC2086  # $sudo is deliberately unquoted: empty means "no prefix"
+    printf '%s\n' "$rendered" | $sudo tee "$HTTP_UNIT_PATH" >/dev/null \
+        || die "$E_IO" "cannot write $HTTP_UNIT_PATH"
+    # shellcheck disable=SC2086
+    $sudo systemctl daemon-reload || die "$E_IO" "systemctl daemon-reload failed"
+    # shellcheck disable=SC2086
+    $sudo systemctl enable "$HTTP_UNIT_NAME" >/dev/null 2>&1 || die "$E_IO" "could not enable $HTTP_UNIT_NAME"
+    # shellcheck disable=SC2086
+    $sudo systemctl restart "$HTTP_UNIT_NAME" \
+        || die "$E_IO" "could not start $HTTP_UNIT_NAME; see: journalctl -u $HTTP_UNIT_NAME"
+    info "HTTP service installed and started ($HTTP_UNIT_NAME)"
+}
+
+# http_unit_remove -- a file test first, so a host that never had the
+# service needs no root at all. The data folder is kept as it is.
+http_unit_remove() {
+    if [ ! -f "$HTTP_UNIT_PATH" ]; then
+        info "HTTP service is not installed; nothing to remove"
+        return 0
+    fi
+    local sudo
+    sudo="$(http_sudo)"
+    # shellcheck disable=SC2086
+    $sudo systemctl disable --now "$HTTP_UNIT_NAME" >/dev/null 2>&1 || warn "could not stop $HTTP_UNIT_NAME"
+    # shellcheck disable=SC2086
+    $sudo rm -f "$HTTP_UNIT_PATH" || die "$E_IO" "cannot remove $HTTP_UNIT_PATH"
+    # shellcheck disable=SC2086
+    $sudo systemctl daemon-reload || true
+    info "HTTP service removed; $SERVICE_DIR left as it is"
+}
+
+# ---------------------------------------------------------------------------
+# 17. Command implementations
 # ---------------------------------------------------------------------------
 
 cmd_setup() {
@@ -1844,6 +2260,42 @@ cmd_setup() {
 
     [ -n "$final_org" ] && export GH_DEFAULT_ORG="$final_org"
     [ -n "$final_branch" ] && export GH_DEFAULT_BRANCH="$final_branch"
+
+    # The store moved in fix 50-05. setup is one of the two places that move
+    # it (validate --fix is the other); everything else refuses with a pointer
+    # here. Done last so an earlier failure leaves the store where it was.
+    local had_old=0 mrc=0
+    [ ! -f "$REPOS_FILE_OLD" ] || had_old=1
+    store_migrate apply || mrc=$?
+    case "$mrc" in
+        0) [ "$had_old" -eq 0 ] || info "moved $REPOS_FILE_OLD to $REPOS_FILE" ;;
+        1) die "$E_PRECHECK" "$(store_both_message)" ;;
+        *) die "$E_IO" "could not move $REPOS_FILE_OLD to $REPOS_FILE" ;;
+    esac
+
+    # --- the HTTP service (fix 50-05) ---------------------------------------
+    # Decided by HTTP_SERVICE in .env, not by a flag: see section 16.
+    if ! command -v systemctl >/dev/null 2>&1; then
+        warn "systemd is not available on this host; the HTTP service is skipped"
+    else
+        if [ ! -f "$HTTP_ENV_FILE" ]; then
+            require_cmds openssl
+            http_env_create
+        fi
+        case "$(env_get "$HTTP_ENV_FILE" HTTP_SERVICE)" in
+            ""|yes)
+                require_cmds python3 openssl
+                id -nG | grep -qw docker \
+                    || warn "$(id -un) is not in the docker group; redeploy through the service will not work until it is"
+                http_certs_create
+                http_env_validate
+                http_unit_install "$self"
+                http_fingerprint_print
+                ;;
+            no) http_unit_remove ;;
+            *)  die "$E_PRECHECK" "HTTP_SERVICE in $HTTP_ENV_FILE must be yes or no" ;;
+        esac
+    fi
 
     info "setup complete."
     info "note: already-open shells need 'source ~/.bashrc' to pick up the changes."
@@ -2233,7 +2685,7 @@ rs_repo() {
     jq -nc --arg k "$key" --argjson rec "$(jq -c --arg k "$key" '.repositories[$k]' "$REPOS_FILE")" \
         --argjson st "$top" --argjson im "$images" --argjson lo "$locs_doc" \
         '{id: $k}
-         + ($rec | {name, org, branch, visibility, foreign, origin})
+         + ($rec | {name, org, branch, visibility, foreign, origin, pinned_ref})
          + {status: $st, images: $im, locations: $lo}'
 
     return "$(jq -r '.code' <<< "$top")"
@@ -2380,11 +2832,16 @@ cmd_repo_redeploy() {
 # cmd_repo_update -- folder update across every location of one record.
 cmd_repo_update() {
     local args=()
-    FU_DRY=0
+    FU_DRY=0 FU_REF="" FU_LATEST=0
     while [ $# -gt 0 ]; do
         case "$1" in
             -h|--help) help_repo_update; exit 0 ;;
             --dry-run) FU_DRY=1; shift ;;
+            --ref)
+                [ $# -ge 2 ] || die "$E_ARGS" "--ref requires a value"
+                FU_REF="$2"; shift 2 ;;
+            --ref=*) FU_REF="${1#*=}"; shift ;;
+            --latest) FU_LATEST=1; shift ;;
             --output-format)
                 [ $# -ge 2 ] || die "$E_ARGS" "--output-format requires a value"
                 output_format_set "$2"; shift 2 ;;
@@ -2395,6 +2852,7 @@ cmd_repo_update() {
         esac
     done
     [ "${#args[@]}" -le 1 ] || die "$E_ARGS" "unexpected argument: ${args[1]}"
+    fu_validate_target
 
     precheck_common
     precheck_store
@@ -2432,6 +2890,18 @@ cmd_repo_update() {
     # git work rather than instead of it.
     if [ -n "$FANOUT_ACTED" ] && [ "$FU_DRY" -eq 0 ]; then
         images_update_record "$REC_KEY" "$FANOUT_ACTED"
+    fi
+
+    # The pin, written AFTER the fan-out and only when no location failed:
+    # the record claims a pin only when the checkouts actually hold it. 22
+    # qualifies -- a location already at the pin has it. Never under
+    # --dry-run. Only repo update writes this field; folder update reads it.
+    if [ "$FU_DRY" -eq 0 ] && [ "$rc" -ne "$E_IO" ]; then
+        if [ -n "$FU_REF" ]; then
+            repos_pin_update "$REC_KEY" "$FU_REF"
+        elif [ "$FU_LATEST" -eq 1 ]; then
+            repos_pin_update "$REC_KEY" ""
+        fi
     fi
 
     local n_ok n_fail top
@@ -2642,6 +3112,24 @@ redeploy_check_flags() {
 # FU_DRY -- set by both callers of fu_run. A global rather than a parameter
 # so the fan-out helper can call every folder-level worker the same way.
 FU_DRY=0
+# FU_REF / FU_LATEST -- the target, same contract as FU_DRY. A ref is a
+# commit id or a tag; --latest is origin/<branch> said out loud. Empty and
+# 0 is the plain run. Phase 3 of fix 50-05 gives the plain run a third
+# meaning -- the record's pin -- which is why this is not a boolean.
+FU_REF=""
+FU_LATEST=0
+
+# fu_validate_target -- the parse-time rules for --ref / --latest, shared by
+# both callers so they cannot drift. Runs before the pre-checks: a bad
+# argument should not be answered with "store not found".
+fu_validate_target() {
+    if [ -n "$FU_REF" ] && [ "$FU_LATEST" -eq 1 ]; then
+        die "$E_ARGS" "--ref and --latest cannot be combined"
+    fi
+    if [ -n "$FU_REF" ] && [[ ! "$FU_REF" =~ $PIN_REGEX ]]; then
+        die "$E_ARGS" "invalid ref: '$FU_REF' (a commit id or a tag name)"
+    fi
+}
 
 # fu_run <loc> -- update one checkout. Prints ONE status object; returns its
 # code. Never exits, so `repo update` can call it per location the way
@@ -2668,42 +3156,98 @@ fu_run() {
 
     # git writes progress to stderr and `reset`/`clean` write to stdout;
     # stdout belongs to the document, so their chatter is sent to stderr.
-    if ! git -C "$loc" fetch origin >&2; then
+    if ! git -C "$loc" "${FETCH_ARGS[@]}" >&2; then
         status_obj "$E_CMDOUTPUT" "Failed" "git fetch failed"
         return "$E_CMDOUTPUT"
     fi
 
-    # Plumbing, not `git status | grep behind`: status output is localised,
-    # and on a DIVERGED branch it says "have diverged" with no "behind" in
-    # it -- so the one case reset --hard exists to repair would report
-    # nothing to do. rev-list counts what the remote has and we do not, which
-    # is non-zero for behind and diverged alike.
-    local behind
-    if ! behind="$(git -C "$loc" rev-list --count "HEAD..origin/$branch" 2>/dev/null)"; then
-        status_obj "$E_CMDOUTPUT" "Failed" "cannot compare against origin/$branch"
-        return "$E_CMDOUTPUT"
+    # Two modes from here. A ref is decided by sha EQUALITY, which is what
+    # lets a rollback to an older commit work -- `rev-list HEAD..<older>` is
+    # 0 and would call it nothing to do. The plain branch mode keeps 50-04's
+    # behind-test unchanged: a checkout that is merely AHEAD of its remote is
+    # still 22 there, and equality would silently reset it.
+    # The plain run's third meaning: the record's pin. Read HERE, in the
+    # primitive, because `git-utils update` in a checkout is folder update --
+    # a pin the primitive ignored would roll forward under any operator habit
+    # or cron line, silently. Folder commands read the pin and never write it.
+    local ref="$FU_REF" via=""
+    if [ -z "$ref" ] && [ "$FU_LATEST" -eq 0 ]; then
+        local key pin
+        key="$(repos_find_by_location "$loc")"        # fv_run proved it is tracked
+        pin="$(repos_get_field "$key" pinned_ref)"
+        if [ -n "$pin" ]; then
+            # a stored value is data from a file and is about to become an
+            # argv for git; the same rule --ref is held to applies
+            if ! repos_pin_valid "$key"; then
+                status_obj "$E_DBFORMAT" "Failed" "record '$key' has an invalid pinned_ref; run repo validate --fix"
+                return "$E_DBFORMAT"
+            fi
+            ref="$pin"
+            via="pinned "
+        fi
     fi
-    case "$behind" in
-        ""|*[!0-9]*)
-            status_obj "$E_CMDOUTPUT" "Failed" "unexpected rev-list output: '$behind'"
-            return "$E_CMDOUTPUT" ;;
-    esac
 
-    if [ "$behind" -eq 0 ]; then
-        # 22 is a success in the everyday sense -- nothing was wrong, there
-        # was simply nothing to do -- so the status passes. It is distinct
-        # from 0 so a cron job can tell 'deployed' from 'no change' without
-        # parsing anything, and so the fan-out can count it as a skip.
-        status_obj "$E_NOUPDATE" "Skipped" "Already up to date"
-        return "$E_NOUPDATE"
+    local target dry_desc done_desc
+    if [ -n "$ref" ]; then
+        local sha arc=0
+        if ! sha="$(git -C "$loc" rev-parse --verify -q "${ref}^{commit}")"; then
+            status_obj "$E_NOTFOUND" "Failed" "${via}ref '$ref' does not resolve"
+            return "$E_NOTFOUND"
+        fi
+        # A deployment record names a branch; a ref off that branch is a
+        # wrong argument, not a missing one. Exactly 1 means "no", anything
+        # else non-zero means git could not answer (128 for an unknown rev).
+        git -C "$loc" merge-base --is-ancestor "$sha" "origin/$branch" 2>/dev/null || arc=$?
+        if [ "$arc" -eq 1 ]; then
+            status_obj "$E_ARGS" "Failed" "${via}ref '$ref' is not on origin/$branch"
+            return "$E_ARGS"
+        elif [ "$arc" -ne 0 ]; then
+            status_obj "$E_CMDOUTPUT" "Failed" "cannot test whether '$ref' is on origin/$branch"
+            return "$E_CMDOUTPUT"
+        fi
+        if [ "$(git -C "$loc" rev-parse HEAD 2>/dev/null)" = "$sha" ]; then
+            status_obj "$E_NOUPDATE" "Skipped" "Already at ${via}$ref"
+            return "$E_NOUPDATE"
+        fi
+        target="$sha"
+        dry_desc="Would reset to ${via}$ref (${sha:0:7})"
+        done_desc="Reset to ${via}$ref (${sha:0:7})"
+    else
+        # Plumbing, not `git status | grep behind`: status output is localised,
+        # and on a DIVERGED branch it says "have diverged" with no "behind" in
+        # it -- so the one case reset --hard exists to repair would report
+        # nothing to do. rev-list counts what the remote has and we do not, which
+        # is non-zero for behind and diverged alike.
+        local behind
+        if ! behind="$(git -C "$loc" rev-list --count "HEAD..origin/$branch" 2>/dev/null)"; then
+            status_obj "$E_CMDOUTPUT" "Failed" "cannot compare against origin/$branch"
+            return "$E_CMDOUTPUT"
+        fi
+        case "$behind" in
+            ""|*[!0-9]*)
+                status_obj "$E_CMDOUTPUT" "Failed" "unexpected rev-list output: '$behind'"
+                return "$E_CMDOUTPUT" ;;
+        esac
+
+        if [ "$behind" -eq 0 ]; then
+            # 22 is a success in the everyday sense -- nothing was wrong, there
+            # was simply nothing to do -- so the status passes. It is distinct
+            # from 0 so a cron job can tell 'deployed' from 'no change' without
+            # parsing anything, and so the fan-out can count it as a skip.
+            status_obj "$E_NOUPDATE" "Skipped" "Already up to date"
+            return "$E_NOUPDATE"
+        fi
+        target="origin/$branch"
+        dry_desc="$behind commit(s) available"
+        done_desc="Updated $behind commit(s)"
     fi
 
     if [ "$FU_DRY" -eq 1 ]; then
-        status_obj 0 "Ok" "$behind commit(s) available"
+        status_obj 0 "Ok" "$dry_desc"
         return 0
     fi
 
-    if ! git -C "$loc" reset --hard "origin/$branch" >&2; then
+    if ! git -C "$loc" reset --hard "$target" >&2; then
         status_obj "$E_CMDOUTPUT" "Failed" "git reset --hard failed"
         return "$E_CMDOUTPUT"
     fi
@@ -2711,18 +3255,23 @@ fu_run() {
         status_obj "$E_CMDOUTPUT" "Failed" "git clean failed"
         return "$E_CMDOUTPUT"
     fi
-    status_obj 0 "Ok" "Updated $behind commit(s)"
+    status_obj 0 "Ok" "$done_desc"
     return 0
 }
 
 # cmd_folder_update -- bring one checkout up to date, if it is behind.
 cmd_folder_update() {
     local args=()
-    FU_DRY=0
+    FU_DRY=0 FU_REF="" FU_LATEST=0
     while [ $# -gt 0 ]; do
         case "$1" in
             -h|--help) help_folder_update; exit 0 ;;
             --dry-run) FU_DRY=1; shift ;;
+            --ref)
+                [ $# -ge 2 ] || die "$E_ARGS" "--ref requires a value"
+                FU_REF="$2"; shift 2 ;;
+            --ref=*) FU_REF="${1#*=}"; shift ;;
+            --latest) FU_LATEST=1; shift ;;
             --output-format)
                 [ $# -ge 2 ] || die "$E_ARGS" "--output-format requires a value"
                 output_format_set "$2"; shift 2 ;;
@@ -2733,6 +3282,7 @@ cmd_folder_update() {
         esac
     done
     [ "${#args[@]}" -le 1 ] || die "$E_ARGS" "unexpected argument: ${args[1]}"
+    fu_validate_target
 
     precheck_common
     precheck_store
@@ -2788,14 +3338,52 @@ cmd_folder_repo() {
 # trade-off is that this compares the remote branch head against local HEAD
 # and so answers "different", not "behind/ahead/diverged" -- which is enough
 # here. folder update does the fetch and gets the exact answer.
+# fs_target_commit <loc> <branch> <pin> -- the commit an update would go to,
+# by the cheapest means that is CORRECT for each shape of target:
+#
+#   no pin       the remote branch head   ls-remote refs/heads/<branch>
+#   pinned sha   the sha itself, locally  rev-parse <pin>^{commit}
+#   pinned tag   the tag's REMOTE commit  ls-remote refs/tags/<pin> + ^{}
+#
+# A sha cannot move, so the remote has nothing to add. A tag can, and this
+# command does not fetch -- so it asks the remote, the same way it already
+# asks about the branch, and takes the peeled ^{} line that carries the
+# commit of an annotated tag (a lightweight tag has only the plain line).
+# Tag or sha is decided by whether refs/tags/<pin> exists locally, never by
+# sniffing hex: a tag may look like a short sha. The pinned tag is always
+# local, because the update that set the pin fetched it.
+#
+# ls-remote prints NOTHING and exits 0 for a ref that does not exist, so
+# emptiness is tested, never the exit code -- or a deleted pin would read
+# as "up to date". Returns 1 for the remote, 2 for a pin that cannot be
+# resolved; the caller words those differently.
+fs_target_commit() {
+    local loc="$1" branch="$2" pin="$3" out
+    if [ -z "$pin" ]; then
+        out="$(run_bounded git -C "$loc" ls-remote origin "refs/heads/$branch" 2>/dev/null)" || return 1
+        out="${out%%$'\t'*}"
+        [ -n "$out" ] || return 1
+    elif git -C "$loc" rev-parse --verify -q "refs/tags/$pin" >/dev/null 2>&1; then
+        out="$(run_bounded git -C "$loc" ls-remote origin "refs/tags/$pin" "refs/tags/$pin^{}" 2>/dev/null)" || return 1
+        out="$(printf '%s\n' "$out" \
+            | awk -F'\t' '$2 ~ /\^\{\}$/ {p=$1} $2 !~ /\^\{\}$/ {t=$1} END {print (p != "" ? p : t)}')"
+        [ -n "$out" ] || return 2
+    else
+        out="$(git -C "$loc" rev-parse --verify -q "${pin}^{commit}" 2>/dev/null)" || return 2
+        [ -n "$out" ] || return 2
+    fi
+    printf '%s' "$out"
+}
+
+# fs_update_available <loc> <branch> <pin> -- "would folder update change
+# anything": HEAD against fs_target_commit. Propagates its 1/2.
 fs_update_available() {
-    local loc="$1" branch="$2" remote rhead lhead
-    remote="$(run_bounded git -C "$loc" ls-remote origin "refs/heads/$branch" 2>/dev/null)" || return 1
-    [ -n "$remote" ] || return 1
-    rhead="${remote%%$'\t'*}"
+    local loc="$1" target lhead rc=0
+    target="$(fs_target_commit "$loc" "$2" "$3")" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
     lhead="$(git -C "$loc" rev-parse HEAD 2>/dev/null)" || return 1
     [ -n "$lhead" ] || return 1
-    if [ "$rhead" = "$lhead" ]; then printf 'false'; else printf 'true'; fi
+    if [ "$target" = "$lhead" ]; then printf 'false'; else printf 'true'; fi
 }
 
 # fs_images <loc> -- the live compose images as a JSON array.
@@ -2863,11 +3451,17 @@ fs_images() {
 # Prints the document and RETURNS the code -- it does not exit, because
 # repo status nests one of these per location and cannot afford a worker that
 # leaves. fs_run is where the return becomes the caller's.
+# fs_emit <path> <status> <commit> <pinned_ref> <update_available>
+#         <docker_running> <images> <rc>
+# commit and pinned_ref are strings; empty means null.
 fs_emit() {
-    jq -nc --arg p "$1" --argjson s "$2" --argjson u "$3" \
-        --argjson d "$4" --argjson i "$5" \
-        '{path: $p, status: $s, update_available: $u, docker_running: $d, images: $i}'
-    return "$6"
+    jq -nc --arg p "$1" --argjson s "$2" --arg c "$3" --arg pr "$4" \
+        --argjson u "$5" --argjson d "$6" --argjson i "$7" \
+        '{path: $p, status: $s,
+          commit: (if $c == "" then null else $c end),
+          pinned_ref: (if $pr == "" then null else $pr end),
+          update_available: $u, docker_running: $d, images: $i}'
+    return "$8"
 }
 
 # fs_run <loc> -- the folder status document; returns its code.
@@ -2882,20 +3476,38 @@ fs_run() {
         5|6)
             fs_emit "$loc" "$(jq -c '[.location, .worktree, .tracking, .origin]
                                      | map(select(.status == "Failed")) | .[0]' <<< "$fvout")" \
-                    null null '[]' "$rc"
+                    "" "" null null '[]' "$rc"
             return ;;
     esac
 
+    # The commit, and the record's pin. Both are what update_available is
+    # measured against, so both are in the document: a reader can see not
+    # only THAT an update is available but what the checkout is being held
+    # to. fv_run has proven the folder is tracked, so the key resolves.
+    local commit key pin
+    commit="$(git -C "$loc" rev-parse HEAD 2>/dev/null)" || commit=""
+    key="$(repos_find_by_location "$loc")"
+    pin="$(repos_get_field "$key" pinned_ref)"
+
     # 2. A network fault must not hide the container state, so this failure is
     #    RECORDED and the run continues. Its code outranks whatever the later
-    #    steps report.
-    local tracked_rc=0 update_available=null branch
+    #    steps report. A pin that cannot be resolved is the same kind of
+    #    unknown -- never reported as "no update".
+    local tracked_rc=0 tracked_desc="Cannot determine whether the remote has updates"
+    local update_available=null branch urc=0
     branch="$(adopt_current_branch "$loc" 2>/dev/null)" || branch=""
     if [ -z "$branch" ]; then
         tracked_rc="$E_CMDOUTPUT"
-    elif ! update_available="$(fs_update_available "$loc" "$branch")"; then
+    elif [ -n "$pin" ] && ! repos_pin_valid "$key"; then
         tracked_rc="$E_CMDOUTPUT"
-        update_available=null
+        tracked_desc="Invalid pinned_ref on record '$key'; run repo validate --fix"
+    else
+        update_available="$(fs_update_available "$loc" "$branch" "$pin")" || urc=$?
+        if [ "$urc" -ne 0 ]; then
+            tracked_rc="$E_CMDOUTPUT"
+            update_available=null
+            [ "$urc" -ne 2 ] || tracked_desc="Pinned ref '$pin' cannot be resolved"
+        fi
     fi
 
     # 3. Not a compose project: docker is irrelevant to this folder and is
@@ -2903,12 +3515,12 @@ fs_run() {
     #    different answer from "nothing is running".
     if ! images_is_compose_project "$loc"; then
         if [ "$tracked_rc" -ne 0 ]; then
-            fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "Cannot determine whether the remote has updates")" \
-                    "$update_available" null '[]' "$tracked_rc"
+            fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "$tracked_desc")" \
+                    "$commit" "$pin" "$update_available" null '[]' "$tracked_rc"
             return
         fi
         fs_emit "$loc" "$(status_obj 0 "Ok" "Not a docker compose project")" \
-                "$update_available" null '[]' 0
+                "$commit" "$pin" "$update_available" null '[]' 0
         return
     fi
 
@@ -2917,7 +3529,7 @@ fs_run() {
         local code="$tracked_rc"
         [ "$code" -ne 0 ] || code="$E_PRECHECK"
         fs_emit "$loc" "$(status_obj "$E_PRECHECK" "Failed" "docker is not available")" \
-                "$update_available" null '[]' "$code"
+                "$commit" "$pin" "$update_available" null '[]' "$code"
         return
     fi
 
@@ -2928,7 +3540,7 @@ fs_run() {
         0) running=true ;;
         1) running=false ;;
         *) fs_emit "$loc" "$(status_obj "$E_PRECHECK" "Failed" "cannot determine whether the project is running")" \
-                   "$update_available" null '[]' "$E_PRECHECK"
+                   "$commit" "$pin" "$update_available" null '[]' "$E_PRECHECK"
            return ;;
     esac
 
@@ -2936,11 +3548,11 @@ fs_run() {
     images="$(fs_images "$loc")" || images='[]'
 
     if [ "$tracked_rc" -ne 0 ]; then
-        fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "Cannot determine whether the remote has updates")" \
-                "$update_available" "$running" "$images" "$tracked_rc"
+        fs_emit "$loc" "$(status_obj "$tracked_rc" "Failed" "$tracked_desc")" \
+                "$commit" "$pin" "$update_available" "$running" "$images" "$tracked_rc"
         return
     fi
-    fs_emit "$loc" "$(status_obj 0 "Ok")" "$update_available" "$running" "$images" 0
+    fs_emit "$loc" "$(status_obj 0 "Ok")" "$commit" "$pin" "$update_available" "$running" "$images" 0
 }
 
 cmd_folder_status() {
@@ -3293,7 +3905,7 @@ cmd_repo_keys() {
 }
 
 # ---------------------------------------------------------------------------
-# 17. Help screens
+# 18. Help screens
 # ---------------------------------------------------------------------------
 
 help_main() {
@@ -3305,7 +3917,7 @@ Usage:
 
   git-utils repo add <org/name[/branch]> [-n <key>]
   git-utils repo clone <repo> [<folder_name>]
-  git-utils repo update <repo> [--dry-run]
+  git-utils repo update <repo> [--ref <rev> | --latest] [--dry-run]
   git-utils repo redeploy <repo> [-i] [-t <s>] [--dry-run]
   git-utils repo status (<repo> | -a) [-i] [-t <s>]
   git-utils repo delete <repo> [-f] [--with-folders]
@@ -3316,7 +3928,7 @@ Usage:
   git-utils repo validate <repo> [--fix]
 
   git-utils folder repo [<path>]
-  git-utils folder update [<path>] [--dry-run]
+  git-utils folder update [<path>] [--ref <rev> | --latest] [--dry-run]
   git-utils folder redeploy [<path>] [-i] [-t <s>] [--dry-run]
   git-utils folder status [<path>]
   git-utils folder validate [<path>] [-c <check>]
@@ -3336,6 +3948,9 @@ Every command that emits a document accepts
 `plain` is line-oriented output for pipes. Where a command defines no line
 form it is identical to `text`.
 
+setup also installs the HTTP service, git-utils-http, as a systemd unit --
+or removes it, as HTTP_SERVICE in ~/.config/git-utils/service/.env says.
+
 Aliases:
   git-utils repos ...              same as 'git-utils repo ...'
   git-utils update ...             same as 'git-utils folder update ...'
@@ -3349,15 +3964,16 @@ EOF
 
 help_repo_info() {
     cat << 'EOF'
-git-utils repo info [<repo_key_or_full_name_or_path>]
+git-utils repo info <repo_key_or_full_name>
                     [--output-format json|text|yaml|plain]
 
-Prints one repo record, with its id as the first field. With no argument
-the current folder is used.
+Prints one repo record, with its id as the first field. Takes a repo key
+or a full repo name (org/name/branch) -- never a path. For a checkout,
+let folder repo find its key:
 
-The argument may be a repo key, a full repo name (org/name/branch), or a
-path to a cloned folder — the same three forms 'repo update' and
-'repo delete' accept. Exits 5 if nothing matches.
+  git-utils repo info "$(git-utils folder repo /path/to/checkout)"
+
+Exits 5 if nothing matches.
 EOF
 }
 
@@ -3375,7 +3991,9 @@ that no longer exist are pruned and missing fields are backfilled.
 
 The conversion is the one operation that rewrites the whole file, so it
 is built and verified before anything irreversible happens, and the
-original is copied to a timestamped ~/.repositories.json.<UTC>.bak first.
+original is copied to a timestamped repositories.json.<UTC>.bak beside it
+first. With --fix a store still at the old ~/.repositories.json location is
+moved to ~/.config/git-utils/ before anything else is checked.
 Backups are never overwritten. A conversion that fails verification
 leaves the store untouched and writes no backup at all.
 
@@ -3496,25 +4114,39 @@ EOF
 
 help_folder_update() {
     cat << 'EOF'
-git-utils folder update [<path>] [--dry-run]
+git-utils folder update [<path>] [--ref <commit|tag> | --latest] [--dry-run]
                         [--output-format json|text|yaml|plain]
 
-Updates one checkout, but only when it is actually behind its remote. With
-no argument the current folder is used. Also available as 'git-utils update'.
+Updates one checkout. With no argument the current folder is used. Also
+available as 'git-utils update'.
 
   1. folder validate; a folder that does not check out is not reset
-  2. git fetch origin
-  3. if the remote has commits this checkout does not:
-     git reset --hard origin/<branch> && git clean -fd
+  2. git fetch origin --tags --force --prune --prune-tags
+  3. decide the target and whether HEAD is already there
+  4. git reset --hard <target> && git clean -fd
+
+  --ref <rev>   reset to a commit id or a tag, for this run only. The rev
+                must resolve after the fetch (5 if not) and must be on
+                origin/<branch> (2 if not); a rollback to an older commit
+                on the branch is allowed. Nothing is written to the store.
+  --latest      follow origin/<branch>: reset only when the remote has
+                commits this checkout does not. This is also what a plain
+                run does today; repo update gives the two a difference.
 
 The branch comes from the checkout, which folder validate has already
 reconciled with the record.
 
+The fetch takes moved tags (--force) and drops tags deleted upstream
+(--prune-tags). The latter also removes tags that exist only locally; a
+deployment checkout has none.
+
 --dry-run stops after step 3's decision. It still fetches, so it writes to
 .git, but never touches the working tree.
 
-Exits 0 when it updated (or would, under --dry-run), 22 when already up to
-date, 10 on a git failure, or the failing check's code from folder validate.
+Exits 0 when it updated (or would, under --dry-run), 22 when already at the
+target, 5 for a ref that does not resolve, 2 for a ref off the branch or
+--ref with --latest, 10 on a git failure, or the failing check's code from
+folder validate.
 
 Note that 'reset --hard' and 'clean -fd' discard local commits and untracked
 files in the checkout. That is the intended behaviour for a deployment
@@ -3550,14 +4182,22 @@ Reports one folder: whether its remote has anything new, whether its compose
 containers are running, and how the running containers compare with the
 images on disk. With no argument the current folder is used.
 
+  commit             the checkout's HEAD; null when it is not a work tree
+  pinned_ref         the record's pin; null when it follows its branch
   update_available   true/false, or null when it could not be determined
   docker_running     true/false, or null when this is not a compose project
   images             one entry per compose service
 
-Nothing is changed. update_available uses `git ls-remote`, not a fetch, so
-.git is never written to -- the trade-off is that it answers "different",
-not "behind or ahead". folder update does the fetch and gets the exact
-answer.
+Nothing is changed. update_available asks "would folder update change
+anything", measured against whatever that update would go to: the remote
+branch head, or the pin. A pinned tag is looked up ON THE REMOTE, so a tag
+moved upstream shows as an update; a pinned commit needs no lookup. All of
+it uses `git ls-remote`, never a fetch, so .git is never written to -- the
+trade-off is that it answers "different", not "behind or ahead". folder
+update does the fetch and gets the exact answer.
+
+A pin that cannot be resolved -- its tag deleted upstream, its commit
+missing locally -- is Failed (10) with update_available null, never false.
 
 A remote that cannot be reached does NOT hide the container state: the
 failure is recorded, the run continues, and its code outranks the rest.
@@ -3579,6 +4219,19 @@ git-utils setup [-o|--default-org <org>] [-b|--default-branch <branch>]
 
 Installs git-utils as a symlink in /usr/local/sbin (or /usr/sbin) and
 configures GH_DEFAULT_ORG / GH_DEFAULT_BRANCH in ~/.bashrc.
+
+A store left at ~/.repositories.json by an older git-utils is moved to
+~/.config/git-utils/repositories.json, backups included. A store at both
+locations is an error: delete the stale one by hand and run setup again.
+
+Also installs the HTTP service (git-utils-http) as a systemd unit running
+as the current user, or removes it -- decided by HTTP_SERVICE in
+~/.config/git-utils/service/.env, which setup creates with defaults, a
+generated token (printed once) and a self-signed certificate. Re-running
+setup reloads the unit; the certificate's fingerprint is printed every
+time, for the caller that pins it. Set HTTP_SERVICE=no and re-run to
+remove the unit; the data folder is kept. Hosts without systemd get a
+warning and no service.
 
 Already-open shells must run 'source ~/.bashrc' to see the changes.
 EOF
@@ -3692,13 +4345,25 @@ EOF
 
 help_repo_update() {
     cat << 'EOF'
-git-utils repo update <repo_key_or_full_name> [--dry-run]
-                      [--output-format json|text|yaml|plain]
+git-utils repo update <repo_key_or_full_name> [--ref <commit|tag> | --latest]
+                      [--dry-run] [--output-format json|text|yaml|plain]
 
 Runs folder update on every location of one record. A path is not accepted;
 to update a single checkout use:
 
   git-utils folder update <path>
+
+  --ref <rev>   reset every location to a commit id or a tag, and record
+                it on the record as pinned_ref. From then on a plain
+                update holds that pin -- every location, and folder
+                update in any of them -- until --latest releases it.
+  --latest      follow origin/<branch> again, and remove pinned_ref.
+  (nothing)     the pin if the record has one, else origin/<branch>.
+
+The pin is written after the run and only when no location failed, so
+the record claims a pin only when the checkouts actually hold it; a
+location already at the pin counts as holding it. Never written under
+--dry-run. Only this command writes the pin; folder update reads it.
 
 Every location is processed even after one fails, so one broken checkout does
 not hide the state of the others.
@@ -3750,7 +4415,7 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# 18. Argument router
+# 19. Argument router
 # ---------------------------------------------------------------------------
 
 main() {

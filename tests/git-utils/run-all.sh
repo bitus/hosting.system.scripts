@@ -4,7 +4,9 @@
 #   bash tests/run-all.sh            # all suites
 #   bash tests/run-all.sh 01 06      # only the named ones
 #
-# Requires: git, jq, flock, ssh-keygen, docker compose (v2), yq.
+# Requires: git, jq, flock, ssh-keygen, docker compose (v2), yq, python3,
+# curl, openssl. Suite 35 also needs systemd and passwordless sudo, and
+# skips itself out loud without them.
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

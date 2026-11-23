@@ -2,6 +2,10 @@
 .env
 .env.test
 
+# Python build artefacts (git-utils-http)
+__pycache__/
+*.pyc
+
 command-shortcuts-custom
 
 CLAUDE.md
