@@ -419,6 +419,16 @@ block_delete() {
     mv "$tmp" "$file"
 }
 
+# sbin_dir -- the directory setup puts its symlink in; 1 when there is none.
+# One definition, because `folder move` has to look in the same place setup
+# wrote to.
+sbin_dir() {
+    if [ -d /usr/local/sbin ]; then printf '%s' /usr/local/sbin
+    elif [ -d /usr/sbin ]; then printf '%s' /usr/sbin
+    else return 1
+    fi
+}
+
 # symlink_dangling <link> <sudo> -- 0 when <link> is a symlink whose target is
 # gone. <sudo> is the caller's $SUDO: "" or "sudo".
 #
@@ -2374,13 +2384,7 @@ cmd_setup() {
     [ -z "$opt_branch" ] || validate_part "$opt_branch" 1 "branch"
 
     local sbin=""
-    if [ -d /usr/local/sbin ]; then
-        sbin=/usr/local/sbin
-    elif [ -d /usr/sbin ]; then
-        sbin=/usr/sbin
-    else
-        die "$E_PRECHECK" "neither /usr/local/sbin nor /usr/sbin exists"
-    fi
+    sbin="$(sbin_dir)" || die "$E_PRECHECK" "neither /usr/local/sbin nor /usr/sbin exists"
 
     local SUDO=""
     if [ ! -w "$sbin" ]; then
@@ -4024,6 +4028,57 @@ fm_blocker() {
               -print -quit 2>/dev/null
 }
 
+# --- the scripts checkout ---
+#
+# The folder being moved may be the one the installed tools run from. Three
+# things on the host then name the old path: the sbin symlinks, the shortcut
+# lines in ~/.bashrc, and the service unit. All three are written by the two
+# `setup` commands, so nothing here rewrites them -- the setups are re-run
+# from the new place, and phase 1's rule (a dangling sbin symlink is
+# repointed) is what lets them succeed.
+#
+# What decides it is what is INSTALLED from the folder, not where this
+# script happens to be running from. The description said the latter; the
+# facts are a superset. Run from a second checkout, the same move would
+# otherwise leave the host's symlink dangling and its unit pointing nowhere.
+
+# fm_link_into <tool> <folder> -- prints the sbin symlink's own text when it
+# names a path under <folder>; 1 otherwise.
+#
+# readlink, never realpath: after the move the link is dangling, and only
+# its text still says where the tool was, which is also where it now is --
+# <new folder> plus whatever followed <folder>.
+fm_link_into() {
+    local sbin text
+    sbin="$(sbin_dir)" || return 1
+    [ -L "$sbin/$1" ] || return 1
+    text="$(readlink -- "$sbin/$1")" || return 1
+    case "$text" in
+        "$2"/*) printf '%s' "$text"; return 0 ;;
+    esac
+    return 1
+}
+
+# fm_unit_script <folder> -- prints the installed unit's GIT_UTILS when that
+# script lives under <folder>; 1 otherwise, including when no unit exists.
+fm_unit_script() {
+    [ -f "$HTTP_UNIT_PATH" ] || return 1
+    local v
+    v="$(sed -n 's/^Environment=GIT_UTILS=//p' "$HTTP_UNIT_PATH" 2>/dev/null | tail -n 1)" || return 1
+    case "$v" in
+        "$1"/*) printf '%s' "$v"; return 0 ;;
+    esac
+    return 1
+}
+
+# fm_unit_resume <sudo> -- start the unit again after a move that did not
+# happen. Never fatal: the caller is already on its way out with the reason.
+fm_unit_resume() {
+    # shellcheck disable=SC2086  # $1 is "" or "sudo": empty means "no prefix"
+    $1 systemctl start "$HTTP_UNIT_NAME" >&2 \
+        || warn "$HTTP_UNIT_NAME was stopped for the move and could not be started again; run: sudo systemctl start $HTTP_UNIT_NAME"
+}
+
 # fm_mount <path> -- the mount point <path> lives on.
 fm_mount() { df --output=target -- "$1" 2>/dev/null | tail -n 1; }
 
@@ -4145,9 +4200,53 @@ cmd_folder_move() {
         fi
     fi
 
+    # 10 -- the scripts checkout. What is installed from this folder, read
+    # now: after the move the symlinks dangle and say nothing but their text.
+    local gu_link ss_link unit_gu gu_new="" ss_new="" fm_sudo=""
+    gu_link="$(fm_link_into git-utils "$src")"    || gu_link=""
+    ss_link="$(fm_link_into system-setup "$src")" || ss_link=""
+    unit_gu="$(fm_unit_script "$src")"            || unit_gu=""
+    # Where each script will be: the new folder plus the same tail.
+    if   [ -n "$gu_link" ]; then gu_new="$dst${gu_link#"$src"}"
+    elif [ -n "$unit_gu" ]; then gu_new="$dst${unit_gu#"$src"}"
+    fi
+    [ -z "$ss_link" ] || ss_new="$dst${ss_link#"$src"}"
+    if [ -n "$gu_new$ss_new" ] && [ "$(id -u)" -ne 0 ]; then
+        local need_sudo=0 sbin
+        [ -z "$unit_gu" ] || need_sudo=1
+        sbin="$(sbin_dir)" || sbin=""
+        if [ -n "$gu_link$ss_link" ] && [ ! -w "$sbin" ]; then need_sudo=1; fi
+        if [ "$need_sudo" -eq 1 ]; then
+            # Now, not after the move: without sudo the setups cannot
+            # repoint anything, and the host would be left with a moved
+            # checkout and nothing that finds it.
+            command -v sudo >/dev/null 2>&1 \
+                || die "$E_PRECHECK" "$src is where the installed tools run from; putting them back in place after the move needs sudo, which is not available"
+            fm_sudo="sudo"
+        fi
+    fi
+
     # Captured before the move: afterwards git may not be able to answer.
     local repair=0
     ! fm_needs_repair "$src" || repair=1
+
+    # The service runs a script that is about to disappear from under it. It
+    # is stopped last of all -- every check has passed -- and started again
+    # on each path below where the folder ends up back where it was.
+    local stopped=0 state=""
+    if [ -n "$unit_gu" ] && command -v systemctl >/dev/null 2>&1; then
+        # 3 is "inactive" and 4 "no such unit": both mean nothing to stop.
+        # "activating" is the ten seconds between a crash and its restart.
+        state="$(systemctl is-active "$HTTP_UNIT_NAME" 2>/dev/null)" || true
+        case "$state" in
+            active|activating|reloading)
+                printf 'note: stopping %s: it runs from the folder being moved\n' "$HTTP_UNIT_NAME" >&2
+                # shellcheck disable=SC2086  # $fm_sudo is "" or "sudo"
+                $fm_sudo systemctl stop "$HTTP_UNIT_NAME" >&2 \
+                    || die "$E_PRECHECK" "could not stop $HTTP_UNIT_NAME; nothing was moved"
+                stopped=1 ;;
+        esac
+    fi
 
     # --- the move ------------------------------------------------------------
     # -T so the folder is never moved INSIDE a destination that appeared in
@@ -4162,8 +4261,10 @@ cmd_folder_move() {
             # Only reachable across filesystems. Do NOT call the destination
             # partial: mv removes the source after a complete copy, so which
             # of the two is whole depends on which step failed.
+            [ "$stopped" -eq 0 ] || warn "$HTTP_UNIT_NAME was stopped for the move and is left stopped"
             die "$E_IO" "could not move $src to $dst, and both now exist. mv removes the source only after a complete copy: if $src still has all of its content, $dst is a partial copy to remove; otherwise compare the two before removing either. The record still says $src"
         fi
+        [ "$stopped" -eq 0 ] || fm_unit_resume "$fm_sudo"
         die "$E_IO" "could not move $src to $dst; nothing was changed"
     fi
 
@@ -4179,8 +4280,10 @@ cmd_folder_move() {
     fi
     if [ "$wrote" -ne 1 ]; then
         if mv -T -- "$dst" "$src" >&2; then
+            [ "$stopped" -eq 0 ] || fm_unit_resume "$fm_sudo"
             die "$E_IO" "could not update $REPOS_FILE (locked by another command, or no longer writable); the folder was moved back to $src"
         fi
+        [ "$stopped" -eq 0 ] || warn "$HTTP_UNIT_NAME was stopped for the move and is left stopped"
         die "$E_IO" "could not update $REPOS_FILE, and could not move the folder back either: the folder is at $dst while the record still says $src. Run 'git-utils validate --fix' and then 'git-utils folder adopt $dst'"
     fi
 
@@ -4198,9 +4301,37 @@ cmd_folder_move() {
         fi
     fi
 
+    # --- the tools that were installed from here -------------------------------
+    # A tool that was never set up from this checkout is not set up by moving
+    # it. Flagless: setup reads GH_DEFAULT_ORG and GH_DEFAULT_BRANCH back out
+    # of its own ~/.bashrc block, so the operator's defaults survive; and
+    # with HTTP_SERVICE=yes it re-renders the unit and restarts it, so
+    # "start the service again" needs no code here. Their output goes to
+    # stderr -- stdout belongs to the document. Both run even when the first
+    # fails: they are independent, and the first failure is the exit code.
+    local tool script src_rc
+    for tool in git-utils system-setup; do
+        case "$tool" in
+            git-utils) script="$gu_new" ;;
+            *)         script="$ss_new" ;;
+        esac
+        [ -n "$script" ] || continue
+        printf 'note: running %s setup from its new place, %s\n' "$tool" "$(dirname -- "$script")" >&2
+        src_rc=0
+        bash "$script" setup >&2 || src_rc=$?
+        [ "$src_rc" -ne 0 ] || continue
+        printf 'error: %s was moved and its record updated, but %s setup failed there (exit %s); once the cause is dealt with, run: bash %q setup\n' \
+            "$dst" "$tool" "$src_rc" "$script" >&2
+        if [ "$rc" -eq 0 ]; then
+            rc="$src_rc"
+            st="$(status_obj "$src_rc" "Failed" "Moved, but $tool setup failed")"
+        fi
+    done
+
     # A document whenever the folder was moved -- which includes the failed
-    # repair, so that `cd "$(git-utils folder move . /opt/docker)"` still
-    # lands in the right place.
+    # repair and a failed setup, so that
+    # `cd "$(git-utils folder move . /opt/docker)"` still lands in the right
+    # place.
     render_output "$(jq -nc --arg r "$key" --arg f "$src" --arg p "$dst" --argjson st "$st" \
         '{repo: $r, from: $f, path: $p, status: $st}')" "$PLAIN_PATH"
     exit "$rc"
@@ -4920,8 +5051,17 @@ The record is updated after the move; if that fails the folder is moved
 back. Linked git worktrees are repaired with 'git worktree repair'. A
 location's index in 'repo folders' can change, since locations are sorted.
 
+Moving the checkout git-utils and system-setup are installed from is
+handled: the HTTP service is stopped first, and after the move each tool
+whose sbin symlink (or unit) pointed into the folder has its 'setup' re-run
+from the new place -- which repoints the symlink, rewrites the shortcut
+lines in ~/.bashrc and restarts the service. That needs sudo. Already-open
+shells need 'source ~/.bashrc'. If a setup fails the exit code is that
+setup's, the folder stays moved, and the message names the command to run.
+
   0   moved, record updated
-  1   could not determine whether the compose project has containers
+  1   could not determine whether the compose project has containers;
+      sudo is needed for the scripts checkout and is not available
   2   wrong number of arguments; the target root is inside the folder
   3   target root or store not writable; content that cannot be moved
       intact across filesystems; mv failed; the record could not be updated
