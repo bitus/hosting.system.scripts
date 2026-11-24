@@ -24,6 +24,9 @@ WS=/srv/dk
 WS2=/srv/dk2
 BASHRC="$USER_HOME/.bashrc"
 BASHRC_SAVE=/tmp/ss-dw-bashrc.save
+# Where DOCKER_HOME lives since git-utils fix 50-06; it was a ~/.bashrc block.
+DHFILE=/etc/profile.d/docker-home.sh
+DH_SAVE=/tmp/ss-dw-dockerhome.save
 PASS=0; FAIL=0
 declare -a FAILURES=()
 
@@ -42,16 +45,21 @@ assert() { if eval "$2"; then ok; else bad "$1: assertion failed: $2"; fi; }
 
 owner() { stat -c '%U' "$1" 2>/dev/null; }
 mode()  { stat -c '%a' "$1" 2>/dev/null; }
-home_line() { grep -c "^export DOCKER_HOME=\"$1\"$" "$BASHRC" 2>/dev/null || true; }
+home_line() { grep -c "^export DOCKER_HOME='$1'$" "$DHFILE" 2>/dev/null || true; }
 
 cleanup_all() {
     sudo rm -rf "$WS" "$WS2" /srv/dk-file
     if [ -f "$BASHRC_SAVE" ]; then cp "$BASHRC_SAVE" "$BASHRC"; rm -f "$BASHRC_SAVE"; fi
+    # As found - or a later bare `docker` would keep, and recreate, /srv/dk.
+    sudo rm -f "$DHFILE"
+    if [ -f "$DH_SAVE" ]; then sudo install -m 0644 -o root -g root "$DH_SAVE" "$DHFILE"; rm -f "$DH_SAVE"; fi
 }
 trap cleanup_all EXIT
 
 echo "### preparing"
 cp "$BASHRC" "$BASHRC_SAVE"
+rm -f "$DH_SAVE"
+if [ -f "$DHFILE" ]; then cat "$DHFILE" > "$DH_SAVE"; fi
 sudo mkdir -p /srv
 sudo rm -rf "$WS" "$WS2" /srv/dk-file
 echo "  user=$USER_NAME  default workspace=$DEFAULT_WS"
@@ -75,8 +83,10 @@ assert G1b "[ -d '$WS' ]"
 assert G1c "[ \"\$(owner '$WS')\" = '$USER_NAME' ]"
 assert G1d "[ \"\$(mode '$WS')\" = 755 ]"
 assert G1e "[ \"\$(home_line '$WS')\" = 1 ]"
-# exactly one DOCKER_HOME line: block_upsert replaces, it does not accumulate
-assert G1f "[ \"\$(grep -c '^export DOCKER_HOME=' '$BASHRC')\" = 1 ]"
+# exactly one DOCKER_HOME line: the file is replaced whole, nothing accumulates
+assert G1f "[ \"\$(grep -c '^export DOCKER_HOME=' '$DHFILE')\" = 1 ]"
+# and none left in ~/.bashrc, which is read later and would win
+assert G1g "! grep -q '^export DOCKER_HOME=' '$BASHRC'"
 
 echo
 echo "=== G6: an existing writable workspace is left completely alone ==="
@@ -125,7 +135,7 @@ echo "=== G8: changing --workspace repoints DOCKER_HOME, old dir stays ==="
 run G8 0 "created workspace folder $WS2" docker --workspace "$WS2"
 assert G8b "[ \"\$(home_line '$WS2')\" = 1 ]"
 assert G8c "[ \"\$(home_line '$WS')\" = 0 ]"
-assert G8d "[ \"\$(grep -c '^export DOCKER_HOME=' '$BASHRC')\" = 1 ]"
+assert G8d "[ \"\$(grep -c '^export DOCKER_HOME=' '$DHFILE')\" = 1 ]"
 # this command never deletes data
 assert G8e "[ -d '$WS' ]"
 assert G8f "[ -f '$WS/root-owned' ]"
@@ -152,10 +162,13 @@ run G9h 2 "nonsense" file "$DOC"
 rm -f "$DOC"
 
 echo
-echo "=== G2: no --workspace still means the default ==="
-run G2 0 "" docker
-assert G2b "[ \"\$(home_line '$DEFAULT_WS')\" = 1 ]"
-assert G2c "[ -d '$DEFAULT_WS' ]"
+echo "=== G2: no --workspace keeps the configured one (it used to mean the default) ==="
+# git-utils fix 50-06: after moving everything to another workspace, a bare
+# re-run must not quietly point DOCKER_HOME back at an empty ~/docker. The
+# default itself is test-docker-home.sh's case 128.
+run G2 0 "already configured" docker
+assert G2b "[ \"\$(home_line '$WS')\" = 1 ]"
+assert G2c "[ \"\$(home_line '$DEFAULT_WS')\" = 0 ]"
 
 echo
 echo "=== the non-recursive rule is stated where it can be seen ==="
