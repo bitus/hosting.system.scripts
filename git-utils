@@ -5091,7 +5091,8 @@ EOF
 
 help_folder_move() {
     cat << 'EOF'
-git-utils folder move <path> <target_root> [--output-format json|text|yaml|plain]
+git-utils folder move <path> <target_root>
+                      [--output-format json|text|yaml|plain]
 
 Moves a recorded checkout into another parent folder and updates its record.
 Both arguments are required. The folder keeps its name: the destination is
@@ -5111,12 +5112,14 @@ Nothing is changed unless every check passes:
     'docker compose down' first; 'stop' is not enough -- a stopped container
     keeps the old absolute paths, and starting it after the move makes docker
     recreate the old folder, empty and owned by root
-  * when the target is on another filesystem or mount the move is a copy: everything
-    in the folder must be owned by you, readable, and in folders you can
-    write to. Otherwise the message gives the 'sudo mv' route
+  * when the target is on another filesystem or mount the move is a copy:
+    everything in the folder must be owned by you, readable, and in folders
+    you can write to. Otherwise the message gives the 'sudo mv' route
   * a submodule checkout is refused; move its superproject
 
 The containers are not stopped or started for you: 'down', move, 'up -d'.
+The target root is not created either: 'system-setup docker --home <path>'
+is what makes a workspace, and points DOCKER_HOME at it.
 
 What a move cannot fix: bind mounts written as ABSOLUTE paths in a compose
 file or .env still name the old folder. Relative ones (./data) follow it.
