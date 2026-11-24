@@ -202,6 +202,42 @@ run 2 "76: --since= (empty) -> 2" folder log "$P" --since=
 run 0 "77: --since later than --until -> 0" folder log "$P" --since "$T3" --until "$T1" --output-format json
 check "77: an empty window is an empty list, not an error" "$( [ "$(nlines)" = "0" ] && echo 1 || echo 0 )"
 
+echo "=== 155-156 (phase 6): a time value must also MEAN something ==="
+# Every one of these matches the pattern and is refused by docker. Left to
+# docker they came back as 10, "docker failed while reading" -- and over HTTP
+# as a 500 -- for what is the caller's own bad argument.
+for v in 2026-02-30T00:00:00Z 2026-02-29T00:00:00Z 2100-02-29T00:00:00Z 2026-04-31T00:00:00Z \
+         2026-00-10T00:00:00Z 2026-13-01T00:00:00Z 2026-01-00T00:00:00Z 2026-01-32T00:00:00Z \
+         2026-01-01T24:00:00Z 2026-01-01T23:60:00Z 2026-01-01T23:59:60Z \
+         2026-01-01T00:00:00+24:00 2026-01-01T00:00:00-00:60; do
+    run 2 "155: --since $v -> 2" folder log "$P" --since "$v"
+done
+run 2 "155: and for --until" folder log "$P" --until 2026-02-30T00:00:00Z
+check "155: the message still shows what is accepted" "$( printf '%s' "$LAST_ERR" | grep -q '18:00:55Z' && echo 1 || echo 0 )"
+# 08 and 09 are in there on purpose: they are not octal numbers.
+for v in 2024-02-29T00:00:00Z 2000-02-29T00:00:00Z 2026-12-31T23:59:59.999999999Z \
+         2026-08-09T08:09:09+23:59 0000-01-01T00:00:00Z; do
+    run 0 "155: --since $v is a real instant -> 0" folder log "$P" --since "$v" --output-format json
+done
+# Go counts a duration in int64 nanoseconds: 9223372036 s is the last whole
+# second that fits, however it is spelled.
+for v in 9223372037s 2562047h47m17s 2562048h 153722868m 99999999999999999999h 1h99999999999s; do
+    run 2 "156: --since $v is more than docker can count -> 2" folder log "$P" --since "$v"
+done
+run 2 "156: and for --until" folder log "$P" --until 2562048h
+for v in 9223372036s 2562047h47m16s 153722867m 0s 0m0s 00000000000000000000000000000001h 1h1h1h 08m09s; do
+    run 0 "156: --since $v -> 0" folder log "$P" --since "$v" --output-format json
+done
+check "156: and the last of those was applied, not just accepted: eight minutes back is everything" \
+    "$( [ "$(nlines)" = "$TOTAL_LINES" ] && echo 1 || echo 0 )"
+
+echo "=== 157 (phase 6): a service name with a newline in it ==="
+# grep reads a pattern with a newline as several patterns, so this used to
+# pass the whole-line test as `web` and then fail inside docker as a 10.
+run 5 "157: 'nosuch<newline>web' -> 5, not 10" folder log "$P" --service $'nosuch\nweb'
+run 5 "157: nor are two real names one name" folder log "$P" --service $'web\nworker'
+run 0 "157: the two as two switches are still fine" folder log "$P" --service web --service worker --output-format json
+
 echo "=== 84-85: output formats, and the alias ==="
 run 0 "84: plain" folder log "$P"
 check "84: one '<timestamp> <service> <text>' per line" \
