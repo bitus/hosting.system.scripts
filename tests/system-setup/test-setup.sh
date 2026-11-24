@@ -64,6 +64,34 @@ assert 69i "[ \"\$(path_lines_in_block)\" = 1 ]"
 assert 69j "[ -L '$LINK' ]"
 
 echo
+echo "=== 56-58, 136: a dangling symlink is repointed; a live one never is (fix 50-06) ==="
+# 56: the target is gone -- what a moved checkout leaves behind.
+sudo ln -sfn /nonexistent/elsewhere/system-setup "$LINK"
+run 56a 0 "/nonexistent/elsewhere/system-setup, which no longer exists; repointed" setup
+assert 56b "[ \"\$(readlink -f '$LINK')\" = \"\$(realpath '$SCRIPT')\" ]"
+# 58: and now that it points here, the old behaviour is unchanged.
+run 58 0 "already exists" setup
+# 57: a symlink to a script that EXISTS elsewhere is somebody's, and is left.
+FOREIGN="$(mktemp -d)"
+printf '#!/bin/sh\n' > "$FOREIGN/system-setup"; chmod +x "$FOREIGN/system-setup"
+sudo ln -sfn "$FOREIGN/system-setup" "$LINK"
+run 57a 0 "points at $FOREIGN/system-setup" setup
+assert 57b "[ \"\$(readlink '$LINK')\" = '$FOREIGN/system-setup' ]"
+# 136: a target this user cannot REACH is not a target that is gone. `-e` is
+# false for it as well, so decided without root it would be taken over.
+sudo mkdir "$FOREIGN/locked"
+sudo cp "$FOREIGN/system-setup" "$FOREIGN/locked/system-setup"
+sudo chmod 700 "$FOREIGN/locked"
+sudo ln -sfn "$FOREIGN/locked/system-setup" "$LINK"
+assert 136a "[ ! -e '$LINK' ]"
+OUT="$(bash "$SCRIPT" setup 2>&1)"
+if grep -q "no longer exists" <<< "$OUT"; then bad "136b: an unreachable target was treated as dangling :: $OUT"; else ok; fi
+assert 136c "[ \"\$(readlink '$LINK')\" = '$FOREIGN/locked/system-setup' ]"
+# back to the state the cases below expect
+sudo rm -rf "$FOREIGN"; sudo rm -f "$LINK"
+run 56z 0 "installed $LINK" setup
+
+echo
 echo "=== the installed symlink actually runs ==="
 run s1 0 "Usage:" --help
 if "$LINK" --help 2>&1 | grep -q "Usage:"; then ok; else bad "s2: $LINK is not executable as a command"; fi

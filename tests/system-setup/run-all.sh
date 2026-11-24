@@ -23,7 +23,7 @@ SCRIPT="$REPO/system-setup"
 export SCRIPT
 
 SUITES=(validation inspect hdd-list file setup ntp hdd hdd-add hdd-remove
-        hdd-expand docker docker-workspace bootstrap exec-bit)
+        hdd-expand docker docker-workspace docker-home bootstrap exec-bit)
 
 FSTAB_BEFORE="$(sudo md5sum /etc/fstab | cut -d' ' -f1)"
 TOTAL=0; FAILED=0; SKIPPED=0
@@ -93,11 +93,19 @@ fi
 bash "$SCRIPT" setup >/dev/null 2>&1
 sudo bash "$SCRIPT" docker >/dev/null 2>&1
 BLOCKS="$(grep -c '>>> system-setup' "$HOME/.bashrc" 2>/dev/null || true)"
-if [ "$BLOCKS" = 3 ]; then
-    echo "\$HOME/.bashrc  reconverged (3 blocks: PATH, shortcuts, docker)"
+# DOCKER_HOME left ~/.bashrc for /etc/profile.d (git-utils fix 50-06), so the
+# docker run above also removes the old block if this host still had one.
+if [ "$BLOCKS" = 2 ]; then
+    echo "\$HOME/.bashrc  reconverged (2 blocks: PATH, shortcuts)"
 else
-    echo "\$HOME/.bashrc  $BLOCKS block(s) after reconverging, expected 3"
+    echo "\$HOME/.bashrc  $BLOCKS block(s) after reconverging, expected 2"
     BAD+=("\$HOME/.bashrc did not reconverge")
+fi
+if grep -q "^export DOCKER_HOME='/" /etc/profile.d/docker-home.sh 2>/dev/null; then
+    echo "DOCKER_HOME     $(sed -n "s/^export DOCKER_HOME='\(.*\)'\$/\1/p" /etc/profile.d/docker-home.sh) (in /etc/profile.d/docker-home.sh)"
+else
+    echo "DOCKER_HOME     not exported from /etc/profile.d/docker-home.sh"
+    BAD+=("DOCKER_HOME did not reconverge")
 fi
 
 echo

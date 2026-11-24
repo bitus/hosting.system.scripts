@@ -104,12 +104,58 @@ else
     check "warns that the symlink already points here" \
         "$( echo "$LAST_ERR" | grep -q 'already points here' && echo 1 || echo 0 )"
 
-    echo "--- a symlink pointing somewhere else is reported, not silently kept ---"
+    # Fix 50-06 split this case in two. It used to plant a symlink to
+    # /nonexistent/... and assert that it was reported and kept -- but a
+    # symlink whose target is GONE is exactly what a moved checkout leaves
+    # behind, and keeping it is why re-running setup could not repair one.
+    # What must still be left alone is a symlink to a script that EXISTS.
+    echo "--- 54: a symlink to another LIVE script is reported and left alone ---"
+    mkdir -p "$WORK/elsewhere"
+    printf '#!/bin/sh\n' > "$WORK/elsewhere/git-utils"; chmod +x "$WORK/elsewhere/git-utils"
+    $SUDO_T rm -f "$SBIN/git-utils"
+    $SUDO_T ln -s "$WORK/elsewhere/git-utils" "$SBIN/git-utils"
+    run 0 "54: setup with a live foreign symlink -> 0" setup
+    check "54: names the path it actually points at" \
+        "$( echo "$LAST_ERR" | grep -q "points at '$WORK/elsewhere/git-utils'" && echo 1 || echo 0 )"
+    check "54: the symlink was not touched" \
+        "$( [ "$(readlink "$SBIN/git-utils")" = "$WORK/elsewhere/git-utils" ] && echo 1 || echo 0 )"
+
+    echo "--- 53: a symlink whose target is gone is repointed ---"
     $SUDO_T rm -f "$SBIN/git-utils"
     $SUDO_T ln -s /nonexistent/elsewhere/git-utils "$SBIN/git-utils"
-    run 0 "setup with a foreign symlink -> 0" setup
-    check "names the path it actually points at" \
-        "$( echo "$LAST_ERR" | grep -q 'points at' && echo 1 || echo 0 )"
+    run 0 "53: setup with a dangling symlink -> 0" setup
+    check "53: repointed at the script that ran" \
+        "$( [ "$(readlink "$SBIN/git-utils")" = "$(realpath "$GU")" ] && echo 1 || echo 0 )"
+    check "53: said so, naming the target that is gone" \
+        "$( echo "$LAST_OUT" | grep 'no longer exists' | grep -q '/nonexistent/elsewhere/git-utils' && echo 1 || echo 0 )"
+    check "53: did not ALSO warn that it points elsewhere" \
+        "$( echo "$LAST_ERR" | grep -q 'points at' && echo 0 || echo 1 )"
+    check "53: runs through the symlink" \
+        "$( "$SBIN/git-utils" -h >/dev/null 2>&1 && echo 1 || echo 0 )"
+    run 0 "55: the next run -> 0" setup
+    check "55: now it already points here, and is left" \
+        "$( echo "$LAST_ERR" | grep -q 'already points here' && echo 1 || echo 0 )"
+
+    echo "--- 136: a target this user cannot REACH is not a target that is gone ---"
+    # `[ -e link ]` is false here too, which is the whole trap: decided as an
+    # ordinary user this live symlink would look dead and be taken over.
+    # Needs a real sudo to build -- as root nothing is unreachable.
+    if [ "$SUDO_T" = "sudo" ]; then
+        sudo mkdir -p "$WORK/locked"
+        sudo cp "$WORK/elsewhere/git-utils" "$WORK/locked/git-utils"
+        sudo chmod 700 "$WORK/locked"
+        sudo ln -sfn "$WORK/locked/git-utils" "$SBIN/git-utils"
+        check "136: the fixture is real -- the target is invisible to this user" \
+            "$( [ -e "$SBIN/git-utils" ] && echo 0 || echo 1 )"
+        run 0 "136: setup -> 0" setup
+        check "136: the symlink was not touched" \
+            "$( [ "$(readlink "$SBIN/git-utils")" = "$WORK/locked/git-utils" ] && echo 1 || echo 0 )"
+        check "136: reported as pointing elsewhere, not as repaired" \
+            "$( echo "$LAST_ERR" | grep -q 'points at' && ! echo "$LAST_OUT" | grep -q 'no longer exists' && echo 1 || echo 0 )"
+        sudo rm -rf "$WORK/locked"
+    else
+        skip "136: an unreachable target is not treated as dangling" "needs sudo to build a root-only directory"
+    fi
     $SUDO_T rm -f "$SBIN/git-utils"
 fi
 

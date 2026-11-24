@@ -9,8 +9,8 @@
 
 # --- docker ----------------------------------------------------------------
 #
-# DOCKER_HOME is exported by `system-setup docker` into its own ~/.bashrc
-# block, NOT set here. That is what makes this guard meaningful: on a host
+# DOCKER_HOME is exported by `system-setup docker`, from
+# /etc/profile.d/docker-home.sh, NOT set here. That is what makes this guard meaningful: on a host
 # where docker was never set up there is no workspace, and these shortcuts
 # would otherwise point at a directory that does not exist.
 

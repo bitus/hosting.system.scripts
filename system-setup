@@ -58,6 +58,10 @@ readonly DOCKER_GPG_URL="https://download.docker.com/linux/debian/gpg"
 readonly DOCKER_REPO_URL="https://download.docker.com/linux/debian"
 readonly DOCKER_KEYRING="/etc/apt/keyrings/docker.asc"
 readonly DOCKER_SOURCES="/etc/apt/sources.list.d/docker.list"
+# Where DOCKER_HOME is exported (fix 50-06): root-owned, read by every
+# account's LOGIN shell, and the whole file belongs to `system-setup docker`.
+# Until then it was a block in the invoking user's ~/.bashrc.
+readonly DOCKER_HOME_FILE="/etc/profile.d/docker-home.sh"
 
 declare -A DEP_PACKAGE=(
     [jq]="jq"
@@ -2187,12 +2191,42 @@ docker_resolve_user() {
         || die "$E_PRECHECK" "cannot resolve the home directory of user '$DOCKER_USER'"
     [ -d "$DOCKER_USER_HOME" ] \
         || die "$E_PRECHECK" "home directory '$DOCKER_USER_HOME' of user '$DOCKER_USER' does not exist"
-    # A --workspace given on the command line wins; this is only the default,
-    # and it cannot be computed before the sudo re-exec because it depends on
-    # the ORIGINAL user's home.
-    [ -n "${DOCKER_WORKSPACE:-}" ] || DOCKER_WORKSPACE="$DOCKER_USER_HOME/docker"
     DOCKER_BASHRC="$DOCKER_USER_HOME/.bashrc"
     debug "invoking user: $DOCKER_USER (home: $DOCKER_USER_HOME)"
+
+    # A file there that this command did not write is not ours to replace,
+    # to remove, or to guess a path from -- whatever was asked for.
+    local configured="" rc=0
+    configured="$(docker_home_read)" || rc=$?
+    [ "$rc" -le 1 ] \
+        || die "$E_PRECHECK" "$DOCKER_HOME_FILE is not in the form this command writes; move it away or correct it, then re-run"
+
+    # Where the workspace is, in this order: the option; what is already
+    # configured; what the old ~/.bashrc block said; and only on a host with
+    # none of those, the default. The default used to come second, so a bare
+    # re-run after `--home /opt/docker` pointed DOCKER_HOME back at ~/docker.
+    # (It cannot be computed before the sudo re-exec in any case: it depends
+    # on the ORIGINAL user's home.)
+    if [ -n "${DOCKER_WORKSPACE:-}" ]; then
+        debug "workspace from the command line: $DOCKER_WORKSPACE"
+    elif [ "$rc" -eq 0 ]; then
+        DOCKER_WORKSPACE="$configured"
+        debug "workspace from $DOCKER_HOME_FILE: $DOCKER_WORKSPACE"
+    else
+        rc=0
+        configured="$(docker_home_old_value)" || rc=$?
+        case "$rc" in
+            0)  DOCKER_WORKSPACE="$configured"
+                debug "workspace from the old block in $DOCKER_BASHRC: $DOCKER_WORKSPACE" ;;
+            1)  DOCKER_WORKSPACE="$DOCKER_USER_HOME/docker"
+                debug "workspace: nothing configured, the default $DOCKER_WORKSPACE" ;;
+            *)  die "$E_PRECHECK" "the DOCKER_HOME block in $DOCKER_BASHRC does not hold a plain absolute path; re-run with --home <path>" ;;
+        esac
+    fi
+    # The option was checked where it was parsed. This is for the other three
+    # sources -- a home directory may have a quote in its name too.
+    docker_home_quotable "$DOCKER_WORKSPACE" \
+        || die "$E_PRECHECK" "the workspace path '$DOCKER_WORKSPACE' contains a single quote or a newline; re-run with --home <path>"
     return 0
 }
 
@@ -2313,8 +2347,9 @@ shortcuts_custom_path() {
 
 # Remove a LEGACY docker-id shortcuts block.
 #
-# The "docker" sentinel id is REUSED by this change: it used to hold the
-# source line, and now holds the DOCKER_HOME export written by cmd_docker.
+# The "docker" sentinel id was REUSED: it first held the source line, and
+# then the DOCKER_HOME export written by cmd_docker -- until fix 50-06 moved
+# that export to /etc/profile.d, after which cmd_docker only removes it.
 # The two are therefore told apart by CONTENT, not by id - a legacy block
 # sources a file, the new one only exports a variable.
 #
@@ -2397,34 +2432,139 @@ shortcuts_present() {
     grep -qF "$(shortcuts_line "$(shortcuts_custom_path "$src")")" "$bashrc"
 }
 
-# DOCKER_HOME lives in ~/.bashrc, in this command's own sentinel block.
+# DOCKER_HOME lives in /etc/profile.d/docker-home.sh (fix 50-06).
 #
-# It is set here rather than in command-shortcuts because the shortcuts are
-# installed by cmd_setup, which may run on a host that never gets docker at
-# all. Exporting the variable from the command that creates the workspace is
-# what lets the shortcuts guard on it: they appear exactly when the workspace
-# does, and not before.
-docker_home_install() {
-    local content
-    content="$(block_marker_open "$BASHRC_ID_DOCKER")
-export DOCKER_HOME=\"$DOCKER_WORKSPACE\"
-$(block_marker_close "$BASHRC_ID_DOCKER")"
+# It is set by this command rather than in command-shortcuts because the
+# shortcuts are installed by cmd_setup, which may run on a host that never
+# gets docker at all. Exporting the variable from the command that creates
+# the workspace is what lets the shortcuts guard on it: they appear exactly
+# when the workspace does, and not before.
+#
+# It used to be a block in the invoking user's ~/.bashrc. /etc/profile.d is
+# read by every account's LOGIN shell, and before ~/.bashrc -- which is why
+# an old block must go in the same run: left behind, it would override the
+# new file with a stale path.
 
-    if [ ! -e "$DOCKER_BASHRC" ]; then
-        : > "$DOCKER_BASHRC"
-        chmod 644 "$DOCKER_BASHRC"
-    fi
-    block_upsert "$DOCKER_BASHRC" "$BASHRC_ID_DOCKER" "$content"
-    # block_upsert writes through a root-owned temp file; hand it back.
-    chown "$DOCKER_USER:" "$DOCKER_BASHRC"
-    info "DOCKER_HOME=$DOCKER_WORKSPACE exported in $DOCKER_BASHRC"
+# docker_home_quotable <path> -- 0 when the path can be written between
+# single quotes. Nothing is special inside them except the quote itself, and
+# a newline would end the line. The old block used double quotes and no
+# escaping, which was survivable in one user's own ~/.bashrc; in a root-owned
+# file sourced by every login, a path holding $(...) would run for everyone.
+docker_home_quotable() {
+    case "$1" in
+        *"'"*|*$'\n'*) return 1 ;;
+    esac
     return 0
 }
 
+# docker_home_read -- prints the home configured in DOCKER_HOME_FILE.
+#   0 printed · 1 nothing configured · 2 the file is not in the form we write
+#
+# Return codes, never `die`: this runs inside $( ), where a die would end the
+# subshell only and the caller would carry on with an empty workspace.
+#
+# "The form we write" is comment and blank lines plus exactly ONE line,
+# export DOCKER_HOME='<absolute path>', already normalised. Anything else --
+# a second statement, another quoting, a symlink, a CRLF file -- is somebody
+# else's file, and neither safe to overwrite nor safe to read a path out of.
+docker_home_read() {
+    local line value="" seen=0 norm
+    local re="^export DOCKER_HOME='(/[^']*)'\$"
+    if [ ! -e "$DOCKER_HOME_FILE" ] && [ ! -L "$DOCKER_HOME_FILE" ]; then
+        return 1
+    fi
+    if [ -L "$DOCKER_HOME_FILE" ] || [ ! -f "$DOCKER_HOME_FILE" ]; then
+        return 2
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        [ "$seen" -eq 0 ] || return 2
+        [[ "$line" =~ $re ]] || return 2
+        value="${BASH_REMATCH[1]}"
+        seen=1
+    done < "$DOCKER_HOME_FILE"
+    [ "$seen" -eq 1 ] || return 2
+    norm="$(normalise_mount "$value")" || return 2
+    [ "$norm" = "$value" ] || return 2
+    printf '%s' "$value"
+}
+
+# docker_home_old_present -- 0 when ~/.bashrc still holds the old block.
+#
+# The "docker" sentinel id once held the shortcuts' source line as well, and
+# that legacy block is cmd_setup's to migrate (see shortcuts_migrate). So
+# this goes by CONTENT too: only a block that exports the variable is ours.
+docker_home_old_present() {
+    local block
+    block="$(block_extract "$DOCKER_BASHRC" "$BASHRC_ID_DOCKER")" || return 1
+    case "$block" in
+        *"export DOCKER_HOME="*) return 0 ;;
+    esac
+    return 1
+}
+
+# docker_home_old_value -- prints the path the old block exported.
+#   0 printed · 1 no such block · 2 a block whose value is not a plain path
+#
+# The old block was written in DOUBLE quotes, so the shell expanded it. A
+# value holding $, a backtick, a backslash or a quote meant something other
+# than its text, and carrying the text over would be a guess.
+docker_home_old_value() {
+    local block line value norm
+    block="$(block_extract "$DOCKER_BASHRC" "$BASHRC_ID_DOCKER")" || return 1
+    line="$(grep -m 1 '^export DOCKER_HOME=' <<< "$block")" || return 1
+    value="${line#export DOCKER_HOME=\"}"
+    [ "$value" != "$line" ] || return 2
+    case "$value" in
+        *\") value="${value%\"}" ;;
+        *) return 2 ;;
+    esac
+    case "$value" in
+        *'$'*|*'`'*|*\\*|*'"'*|*"'"*) return 2 ;;
+        /*) ;;
+        *) return 2 ;;
+    esac
+    norm="$(normalise_mount "$value")" || return 2
+    printf '%s' "$norm"
+}
+
+docker_home_install() {
+    local dir
+    dir="$(dirname "$DOCKER_HOME_FILE")"
+    [ -d "$dir" ] \
+        || die "$E_PRECHECK" "$dir does not exist; login shells on this host would not read DOCKER_HOME from it"
+    # Through a temp file and a rename, so a login that starts mid-write
+    # never sources half a line. The temp name does not end in .sh, which
+    # is what /etc/profile looks for.
+    {
+        printf '%s\n' "# Written by 'system-setup docker'. To change it: system-setup docker --home <path>"
+        printf "export DOCKER_HOME='%s'\n" "$DOCKER_WORKSPACE"
+    } | atomic_write "$DOCKER_HOME_FILE" 644 \
+        || die "$E_IO" "failed to write $DOCKER_HOME_FILE"
+    chown root:root "$DOCKER_HOME_FILE" || die "$E_IO" "failed to set ownership on $DOCKER_HOME_FILE"
+    info "DOCKER_HOME=$DOCKER_WORKSPACE exported in $DOCKER_HOME_FILE"
+
+    if docker_home_old_present; then
+        block_delete "$DOCKER_BASHRC" "$BASHRC_ID_DOCKER"
+        # block_delete writes through a root-owned temp file; hand it back.
+        chown "$DOCKER_USER:" "$DOCKER_BASHRC"
+        info "removed the old DOCKER_HOME block from $DOCKER_BASHRC"
+    fi
+    info "shells that are already open keep the old value: log in again, or run '. $DOCKER_HOME_FILE'"
+    return 0
+}
+
+# "Configured" is the file holding exactly this value, readable by everyone,
+# AND no old block left: a host that still has the block is not done, since
+# the block would win over the file.
 docker_home_present() {
-    [ -f "$DOCKER_BASHRC" ] || return 1
-    grep -qF "$(block_marker_open "$BASHRC_ID_DOCKER")" "$DOCKER_BASHRC" || return 1
-    grep -qF "export DOCKER_HOME=\"$DOCKER_WORKSPACE\"" "$DOCKER_BASHRC"
+    local have
+    have="$(docker_home_read)" || return 1
+    [ "$have" = "$DOCKER_WORKSPACE" ] || return 1
+    [ "$(stat -c '%U:%G %a' "$DOCKER_HOME_FILE" 2>/dev/null)" = "root:root 644" ] || return 1
+    ! docker_home_old_present
 }
 
 docker_do_install() {
@@ -2500,11 +2640,17 @@ docker_do_uninstall() {
         info "restored $DOCKER_DAEMON_FILE from its backup"
     fi
 
-    # Removes the DOCKER_HOME block this command owns. The shell shortcuts are
-    # owned by cmd_setup and are deliberately left alone.
-    block_delete "$DOCKER_BASHRC" "$BASHRC_ID_DOCKER"
-    [ ! -f "$DOCKER_BASHRC" ] || chown "$DOCKER_USER:" "$DOCKER_BASHRC"
-    info "DOCKER_HOME removed from $DOCKER_BASHRC"
+    # Removes the DOCKER_HOME export this command owns -- the file, and the
+    # old ~/.bashrc block if one is still there. docker_resolve_user has
+    # already refused a file that is not ours. The shell shortcuts are owned
+    # by cmd_setup and are deliberately left alone.
+    rm -f "$DOCKER_HOME_FILE" || die "$E_IO" "failed to remove $DOCKER_HOME_FILE"
+    if docker_home_old_present; then
+        block_delete "$DOCKER_BASHRC" "$BASHRC_ID_DOCKER"
+        chown "$DOCKER_USER:" "$DOCKER_BASHRC"
+        info "removed the old DOCKER_HOME block from $DOCKER_BASHRC"
+    fi
+    info "DOCKER_HOME removed from $DOCKER_HOME_FILE"
 
     # This command never deletes data. Image and volume storage is left
     # exactly as it was, and removing it is a deliberate operator decision
@@ -2522,6 +2668,10 @@ docker_do_uninstall() {
 
 cmd_docker() {
     local opt_network="" opt_size="" opt_workspace="" opt_uninstall=0
+    # --home is the same option as -w/--workspace: one variable, so the last
+    # one given wins whichever name it came under. ws_name is only for
+    # messages, which name the switch that was typed.
+    local ws_name="--workspace"
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -2534,10 +2684,12 @@ cmd_docker() {
                 [ $# -ge 2 ] || die "$E_ARGS" "--size requires a value"
                 opt_size="$2"; shift 2 ;;
             --size=*) opt_size="${1#*=}"; shift ;;
-            -w|--workspace)
-                [ $# -ge 2 ] || die "$E_ARGS" "--workspace requires a value"
+            -w|--workspace|--home)
+                ws_name="--workspace"; [ "$1" != "--home" ] || ws_name="--home"
+                [ $# -ge 2 ] || die "$E_ARGS" "$ws_name requires a value"
                 opt_workspace="$2"; shift 2 ;;
-            --workspace=*) opt_workspace="${1#*=}"; shift ;;
+            --workspace=*) ws_name="--workspace"; opt_workspace="${1#*=}"; shift ;;
+            --home=*) ws_name="--home"; opt_workspace="${1#*=}"; shift ;;
             -u|--uninstall) opt_uninstall=1; shift ;;
             --) shift; [ $# -eq 0 ] || die "$E_ARGS" "unexpected argument: $1" ;;
             -*) die "$E_ARGS" "unknown flag: $1" ;;
@@ -2550,7 +2702,7 @@ cmd_docker() {
     [ "$opt_uninstall" -eq 0 ] || [ -z "$opt_network" ] \
         || die "$E_ARGS" "--uninstall cannot be combined with --network"
     [ "$opt_uninstall" -eq 0 ] || [ -z "$opt_workspace" ] \
-        || die "$E_ARGS" "--uninstall cannot be combined with --workspace"
+        || die "$E_ARGS" "--uninstall cannot be combined with $ws_name"
 
     if [ -n "$opt_workspace" ]; then
         # Absolute only, and normalised the same way mount points are. A
@@ -2558,8 +2710,12 @@ cmd_docker() {
         # re-exec, which is never what the operator meant.
         case "$opt_workspace" in
             /*) ;;
-            *) die "$E_ARGS" "invalid --workspace: '$opt_workspace' (must be an absolute path)" ;;
+            *) die "$E_ARGS" "invalid $ws_name: '$opt_workspace' (must be an absolute path)" ;;
         esac
+        # Here, before the sudo re-exec: the value ends up between single
+        # quotes in a file every login sources.
+        docker_home_quotable "$opt_workspace" \
+            || die "$E_ARGS" "invalid $ws_name: the path must not contain a single quote or a newline"
         opt_workspace="$(normalise_mount "$opt_workspace")" \
             || die "$E_ARGS" "refusing to use / as the workspace"
     fi
@@ -3056,6 +3212,8 @@ json_validate() {
                 /*) ;;
                 *) file_err "invalid docker.workspace: '$dw' (must be an absolute path)" ;;
             esac
+            docker_home_quotable "$dw" \
+                || file_err "invalid docker.workspace: the path must not contain a single quote or a newline"
             if [ "$(jf '.docker.enabled')" = "false" ]; then
                 file_err "docker.workspace cannot be combined with docker.enabled: false"
             fi
@@ -3330,6 +3488,28 @@ cmd_file() {
 
 # --- setup -----------------------------------------------------------------
 
+# symlink_dangling <link> <sudo> -- 0 when <link> is a symlink whose target is
+# gone. <sudo> is the caller's $SUDO: "" or "sudo". The same helper, for the
+# same reason, as in git-utils (fix 50-06).
+#
+# `[ -e link ]` is ALSO false when the target merely cannot be reached by the
+# current user -- a script under another account's 0700 home -- so when the
+# caller is using sudo the question is asked as root. sudo exits 1 both when
+# the test is false and when sudo itself could not run, so `test -L`, already
+# known to be true, goes first as the control: a sudo that cannot answer
+# means "not known to be dangling", and the link is left alone.
+symlink_dangling() {
+    local link="$1" sudo_cmd="${2:-}"
+    [ -L "$link" ] || return 1
+    if [ -z "$sudo_cmd" ]; then
+        [ ! -e "$link" ]
+        return
+    fi
+    # No `-n`: like every other sudo call in setup, this one may prompt.
+    "$sudo_cmd" test -L "$link" 2>/dev/null || return 1
+    ! "$sudo_cmd" test -e "$link" 2>/dev/null
+}
+
 cmd_setup() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -3366,7 +3546,18 @@ cmd_setup() {
     if [ -e "$link" ] || [ -L "$link" ]; then
         local target
         target="$(readlink -f "$link" 2>/dev/null || true)"
-        if [ -n "$target" ] && [ "$target" != "$SELF" ]; then
+        if symlink_dangling "$link" "$SUDO"; then
+            # A symlink to a script that EXISTS elsewhere may belong to
+            # another checkout and is not setup's to replace. One whose
+            # target is gone belongs to nothing -- and leaving it is what
+            # made "re-run setup" unable to repair a moved checkout.
+            # `readlink`, not `readlink -f`: the latter prints nothing once
+            # more than the last path component is missing.
+            target="$(readlink "$link" 2>/dev/null || true)"
+            # shellcheck disable=SC2086  # $SUDO is deliberately unquoted: empty means "no prefix"
+            $SUDO ln -sfn "$SELF" "$link" || die "$E_IO" "failed to repoint the symlink $link"
+            info "$link pointed at ${target:-?}, which no longer exists; repointed at $SELF"
+        elif [ -n "$target" ] && [ "$target" != "$SELF" ]; then
             # Naming the real target matters: a symlink left over from another
             # checkout is the other way this failure looks like "setup does
             # not help".
@@ -3438,7 +3629,7 @@ system-setup - basic configuration for freshly deployed Debian 12 VMs
 Usage:
   system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart]
   system-setup hdd <init|add|expand|remove|list> [...]
-  system-setup docker [-n <cidr> [-s <bits>]] [-w <path>] | -u
+  system-setup docker [-n <cidr> [-s <bits>]] [--home <path>] | -u
   system-setup ntp [-s <server>]... | -u
   system-setup tz <zone>
   system-setup file <path|-> [--dry-run]
@@ -3586,22 +3777,36 @@ EOF
 
 help_docker() {
     cat << 'EOF'
-system-setup docker [-n <cidr> [-s <bits>]] [-w <path>] | -u
+system-setup docker [-n <cidr> [-s <bits>]] [--home <path>] | -u
 
 Installs Docker by the official Debian procedure, creates the workspace
-folder, and exports DOCKER_HOME in ~/.bashrc. The shell shortcuts themselves
-are installed by 'system-setup setup' and activate once DOCKER_HOME is set.
+folder, and exports DOCKER_HOME from /etc/profile.d/docker-home.sh. The shell
+shortcuts themselves are installed by 'system-setup setup' and activate once
+DOCKER_HOME is set.
 
   -n, --network <cidr>   address pool that user-defined networks are carved
                          from (default-address-pools), e.g. 10.100.0.0/16
   -s, --size <bits>      prefix length of each network from that pool; default 24
-  -w, --workspace <path> where DOCKER_HOME points; absolute, default ~/docker
+  --home <path>          where DOCKER_HOME points; absolute. Also spelled
+  -w, --workspace <path> -w and --workspace. Given twice, the last wins
   -u, --uninstall        remove Docker and the DOCKER_HOME export
+
+Without --home the workspace stays where it is already configured: a re-run
+for any other reason does not move DOCKER_HOME. Only a host with nothing
+configured gets the default, ~/docker.
+
+DOCKER_HOME is set for every account's LOGIN shell. A shell that is already
+open keeps its old value until you log in again or run
+'. /etc/profile.d/docker-home.sh'; cron jobs and systemd units never see it.
+An older version kept it in ~/.bashrc; that block is removed on the next run.
+The path may not contain a single quote or a newline, and a file at that
+place which this command did not write is left alone: the command stops (1).
 
 An existing workspace is left alone when you can already write to it. If you
 cannot, only the DIRECTORY's ownership is repaired - never its contents, which
-may be bind-mounted into running containers. Changing --workspace between runs
-repoints DOCKER_HOME and leaves the old directory on disk.
+may be bind-mounted into running containers. Changing --home between runs
+repoints DOCKER_HOME and leaves the old directory on disk; to move the
+checkouts themselves, see 'git-utils folder move'.
 
 Applying a pool change restarts dockerd, which stops running containers.
 This command never deletes data. --uninstall leaves /var/lib/docker,
@@ -3657,6 +3862,10 @@ system-setup setup
 
 Installs system-setup as a symlink in /usr/local/sbin (or /usr/sbin), adds
 that folder to PATH in ~/.bashrc, and sources command-shortcuts from there.
+
+An existing symlink that points at another script is reported and left
+alone. One whose target no longer exists is repointed here - which is how
+re-running setup repairs a checkout that was moved.
 
 It also sources command-shortcuts-custom from the same folder, for shortcuts
 specific to this host. That file is git-untracked and need not exist yet - the

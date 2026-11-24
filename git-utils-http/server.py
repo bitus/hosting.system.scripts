@@ -10,7 +10,8 @@ Standard library only. Configuration comes from the environment (the unit's
 EnvironmentFile= puts .env there); this file never reads .env itself, which
 is what lets the test suite run it as a plain process with variables exported.
 
-Spec: Fixes/2026-09-28/01-Description.md, "The HTTP service".
+Spec: Fixes/2026-09-28/01-Description.md, "The HTTP service"; the read-only
+token, the folders and the log endpoints are Fixes/2026-11-23.
 """
 
 import hmac
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log = logging.getLogger("git-utils-http")
@@ -35,12 +37,37 @@ log = logging.getLogger("git-utils-http")
 # never have been a key. "." and ".." are made of allowed characters and are
 # refused by name: they are the two strings that mean something else to
 # every path-shaped consumer downstream.
-KEY_RE = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._-]+$")
+#
+# Every pattern that validates a VALUE ends in \Z, never $: in Python `$`
+# also matches just before a trailing newline, so "key\n" passed a pattern
+# that was written to mean "these characters and nothing else". A path
+# cannot carry a newline; a JSON body and a decoded query string can.
+KEY_RE = re.compile(r"^(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
 # What the update body may name. A tag cannot begin with "-", so it can never
 # be read as a flag by the CLI; a commit id is bare hex.
-COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
-TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
+TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
 MAX_BODY = 64 * 1024
+
+# A folder is addressed by its position among a record's locations: the
+# `index` that `repo folders` prints. No sign, no leading zero. Past
+# INDEX_DIGITS no record has that many locations, and int() of a very long
+# string is an error in itself, so such an index is simply out of range.
+INDEX_RE = re.compile(r"^(0|[1-9][0-9]*)\Z")
+INDEX_DIGITS = 9
+
+# The log endpoint's parameters, in the order they are handed to the CLI,
+# and the CLI's own rules for each (git-utils: LOG_TAIL_MAX, LOG_TS_REGEX,
+# LOG_DUR_REGEX). [0-9], never \d: \d also matches digits from other scripts,
+# and int() would then happily read them.
+LOG_PARAMS = ("tail", "since", "until", "service", "filter")
+LOG_TAIL_RE = re.compile(r"^[0-9]{1,6}\Z")
+LOG_TAIL_MAX = 1000
+LOG_TS_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})\Z")
+LOG_DUR_RE = re.compile(r"^([0-9]+[hms])+\Z")
+# The one rule that is the server's own: the CLI has no limit on a filter.
+LOG_FILTER_MAX = 256
 
 # The git-utils exit codes this layer has an opinion about. Everything else
 # is "host-side failure" when it produced no document.
@@ -63,6 +90,11 @@ WATCH_QUIET = 5.0
 # What the watcher exits with. Non-zero on purpose: Restart=on-failure
 # restarts it, while a deliberate `systemctl stop` is not fought.
 EXIT_RESTART = 3
+
+# What a route asks for, and what a token carries. A scope belongs to the
+# ROUTE, not to the method: `resolve` is a POST that only reads. None in the
+# route table means the route is public.
+SCOPE_READ, SCOPE_WRITE = "read", "write"
 
 # The record fields never sent over the wire: they are paths, and the CD
 # service has no use for the host's filesystem layout.
@@ -90,6 +122,20 @@ class Config:
         if len(token) < 32:
             raise ConfigError("HTTP_TOKEN must be at least 32 characters")
         self.token = token.encode()
+        # The second token may only read. None, never b"", when it is not
+        # configured: an empty secret would be matched by an empty bearer,
+        # and with None there is no second token to match at all.
+        token_ro = env.get("HTTP_TOKEN_READONLY") or ""
+        if token_ro == "":
+            self.token_ro = None
+        else:
+            if len(token_ro) < 32:
+                raise ConfigError("HTTP_TOKEN_READONLY must be at least 32 characters, or empty")
+            # Two names for one secret would make the scope meaningless --
+            # and granted() answers "write" when both match.
+            if hmac.compare_digest(token_ro.encode(), self.token):
+                raise ConfigError("HTTP_TOKEN_READONLY must differ from HTTP_TOKEN")
+            self.token_ro = token_ro.encode()
         self.timeout = self._int(env, "HTTP_TIMEOUT", 180, 1)
         self.timeout_update = self._int(env, "HTTP_TIMEOUT_UPDATE", self.timeout, 1)
         self.timeout_redeploy = self._int(env, "HTTP_TIMEOUT_REDEPLOY", self.timeout, 1)
@@ -149,6 +195,15 @@ def _last_line(text):
     return ""
 
 
+def _shown(args):
+    """Arguments as they are written to the log.
+
+    Until the log endpoint every value that reached an argv came from a tight
+    character set. A filter is free text, and a newline in one must not be
+    able to begin a line of its own in the journal."""
+    return " ".join(a.encode("unicode_escape").decode("ascii") for a in args)
+
+
 def run_git_utils(cfg, args, wall, on_done=None, state=None):
     """Run git-utils with `args` and wait up to `wall` seconds for the answer.
 
@@ -162,7 +217,7 @@ def run_git_utils(cfg, args, wall, on_done=None, state=None):
     drain cannot exit under it.
     """
     argv = [cfg.git_utils] + list(args) + ["--output-format", "json"]
-    log.info("run: %s", " ".join(argv[1:]))
+    log.info("run: %s", _shown(argv[1:]))
     started = time.monotonic()
     proc = subprocess.Popen(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -171,7 +226,7 @@ def run_git_utils(cfg, args, wall, on_done=None, state=None):
     try:
         out, err = proc.communicate(timeout=wall)
     except subprocess.TimeoutExpired:
-        log.warning("still running after %ds: %s", wall, " ".join(argv[1:]))
+        log.warning("still running after %ds: %s", wall, _shown(argv[1:]))
         if state is not None:
             state.inflight_inc()
 
@@ -179,7 +234,7 @@ def run_git_utils(cfg, args, wall, on_done=None, state=None):
             try:
                 o, e = proc.communicate()
                 log.info("finished after %.1fs, exit %d: %s",
-                         time.monotonic() - started, proc.returncode, " ".join(argv[1:]))
+                         time.monotonic() - started, proc.returncode, _shown(argv[1:]))
                 if e.strip():
                     log.debug("stderr: %s", e.rstrip())
             finally:
@@ -275,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     protocol_version = "HTTP/1.1"
 
-    # (method, pattern, needs auth, handler). Order matters: `resolve` is a
+    # (method, pattern, scope, handler). Order matters: `resolve` is a
     # literal segment and must be tried before the `:key` pattern that would
     # otherwise swallow it.
     ROUTES = None  # filled in below the class, so the methods exist
@@ -313,12 +368,22 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(status, outcome.document is not None, outcome.exit_code,
                             result=result, error=outcome.error or None)
 
-    def authorized(self):
+    def granted(self):
+        """The scope the presented token carries, or None.
+
+        Both comparisons are made before either result is used, so how long
+        the answer takes says nothing about which token came close.
+        """
         header = self.headers.get("Authorization") or ""
         if not header.startswith("Bearer "):
-            return False
+            return None
         given = header[len("Bearer "):].strip().encode()
-        return hmac.compare_digest(given, self.state.cfg.token)
+        cfg = self.state.cfg
+        full = hmac.compare_digest(given, cfg.token)
+        ro = cfg.token_ro is not None and hmac.compare_digest(given, cfg.token_ro)
+        if full:
+            return SCOPE_WRITE
+        return SCOPE_READ if ro else None
 
     def read_body(self):
         """The request body as a JSON object; {} when there is none."""
@@ -344,21 +409,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method):
         started = time.monotonic()
-        path = self.path.split("?", 1)[0]
+        # Split by hand, not by urlsplit: the path is matched AS SENT, as it
+        # always was. urlsplit would also route "http://host/health" (an
+        # absolute-form target) and "/health#x" as /health. The query is
+        # kept raw for the one route that reads it; every other route
+        # ignores it, as before.
+        path, _, self.query = self.path.partition("?")
         status = None
+        used = None
         matched_other_method = False
         self.state.inflight_inc()
         try:
-            for route_method, pattern, needs_auth, fn in self.ROUTES:
+            for route_method, pattern, scope, fn in self.ROUTES:
                 m = pattern.match(path)
                 if not m:
                     continue
                 if route_method != method:
                     matched_other_method = True
                     continue
-                if needs_auth and not self.authorized():
-                    status = self.fail(401, "unauthorized")
-                    break
+                if scope is not None:
+                    used = self.granted()
+                    # 401 gives no hint about which token was wrong. 403
+                    # does say why: the caller has already proved it holds a
+                    # valid credential, and "read-only" is no secret to it.
+                    if used is None:
+                        status = self.fail(401, "unauthorized")
+                        break
+                    if scope == SCOPE_WRITE and used != SCOPE_WRITE:
+                        status = self.fail(403, "read-only token")
+                        break
                 # A restart is pending: nothing new is started, but reads
                 # continue -- the CD service may be polling for precisely
                 # the result the drain is waiting on.
@@ -382,7 +461,10 @@ class Handler(BaseHTTPRequestHandler):
             status = self.fail(500, "internal error")
         finally:
             self.state.inflight_dec()
-        log.info("%s %s -> %d in %.1fs", method, path, status, time.monotonic() - started)
+        # The scope that was used -- never the token. "-" is a public route,
+        # or a request that presented nothing valid.
+        log.info("%s %s -> %d in %.1fs scope=%s", method, path, status,
+                 time.monotonic() - started, used or "-")
         if method == "POST":
             self.close_connection = True
 
@@ -529,6 +611,108 @@ def r_redeploy(self, m):
     return _write_route(self, key, args, cfg.timeout_redeploy * max(count, 1) + GRACE)
 
 
+def r_folders(self, m):
+    """GET /repositories/:key/folders -- repo folders <key>.
+
+    The array as the CLI prints it, each element carrying its `index`: that
+    is how the log endpoint is told which folder to read."""
+    key = m.group("key")
+    if not KEY_RE.match(key):
+        return self.fail(400, "invalid repo key")
+    cfg = self.state.cfg
+    outcome = run_git_utils(cfg, ["repo", "folders", key], cfg.timeout + GRACE)
+    return self.outcome_response(outcome)
+
+
+def log_switches(raw_query):
+    """The log endpoint's query string as `folder log` switches.
+
+    Everything is refused here that the CLI would refuse by its shape, so
+    that a 400 costs no subprocess and nothing unchecked reaches an argv.
+    Each value travels as --name=value: one argument, which the CLI cannot
+    read as a flag whatever it begins with. What a value MEANS -- whether
+    the 30th of February exists -- is left to the CLI, whose exit 2 is a 400
+    as well.
+
+    keep_blank_values, or `filter=` would be dropped and an empty filter
+    could not be told from an absent one. A raw `+` decodes to a space, so a
+    zone offset sent unencoded fails the timestamp rule: a visible 400, not
+    a silently shifted time."""
+    query = urllib.parse.parse_qs(raw_query, keep_blank_values=True)
+    for name in query:
+        if name not in LOG_PARAMS:
+            raise BadRequest("unknown parameter: %s" % name[:64])
+    switches = []
+    for name in LOG_PARAMS:
+        values = query.get(name, [])
+        if len(values) > 1 and name != "service":
+            raise BadRequest("%s may be given only once" % name)
+        for value in values:
+            _log_value_check(name, value)
+            switches.append("--%s=%s" % (name, value))
+    return switches
+
+
+def _log_value_check(name, value):
+    if "\x00" in value:
+        # cannot travel in an argv at all; unchecked it is an exception, and a 500
+        raise BadRequest("invalid %s" % name)
+    if name == "tail":
+        if not LOG_TAIL_RE.match(value) or not 1 <= int(value) <= LOG_TAIL_MAX:
+            raise BadRequest("tail must be a whole number from 1 to %d" % LOG_TAIL_MAX)
+    elif name in ("since", "until"):
+        if not (LOG_TS_RE.match(value) or LOG_DUR_RE.match(value)):
+            raise BadRequest(
+                "invalid %s: expected a timestamp with a zone, such as 2026-11-23T18:00:55Z, "
+                "or a duration such as 10m or 1h30m (a + in a zone offset must be sent as %%2B)" % name)
+    elif name == "service":
+        if value == "":
+            raise BadRequest("service must not be empty")
+    elif name == "filter":
+        if value == "":
+            raise BadRequest("filter must not be empty")
+        if len(value) > LOG_FILTER_MAX:
+            raise BadRequest("filter must be at most %d characters" % LOG_FILTER_MAX)
+
+
+def r_log(self, m):
+    """GET /repositories/:key/folders/:index/log -- folder log <path>.
+
+    Two invocations: `repo folders` to turn the index into a path, then
+    `folder log` on that path. An index is a position, not an identity --
+    locations are kept sorted, so a clone or a move between the two calls
+    can shift it -- and the answer says which folder was read: result.path.
+
+    No lock is taken and nothing is written, so this is served while an
+    update holds the key and during a drain, like every GET."""
+    key = m.group("key")
+    if not KEY_RE.match(key):
+        return self.fail(400, "invalid repo key")
+    raw_index = m.group("index")
+    if not INDEX_RE.match(raw_index):
+        return self.fail(400, "invalid folder index")
+    switches = log_switches(self.query)
+    cfg = self.state.cfg
+    folders = run_git_utils(cfg, ["repo", "folders", key], cfg.timeout + GRACE)
+    if folders.exit_code != 0 or not isinstance(folders.document, list):
+        if folders.timed_out or folders.document is None:
+            return self.outcome_response(folders)    # the unknown key's 404 is here
+        return self.fail(500, "unexpected answer from repo folders")
+    listed = folders.document
+    position = int(raw_index) if len(raw_index) <= INDEX_DIGITS else len(listed)
+    if position >= len(listed):
+        return self.fail(404, "no folder at index %s for '%s'" % (raw_index[:INDEX_DIGITS + 1], key))
+    entry = listed[position]
+    path = entry.get("path") if isinstance(entry, dict) else None
+    # Absolute, so it cannot be read as a flag either. The store holds
+    # nothing else; this is the check that says so.
+    if not isinstance(path, str) or not path.startswith("/"):
+        return self.fail(500, "unexpected answer from repo folders")
+    outcome = run_git_utils(cfg, ["folder", "log", path, "-t", str(cfg.timeout)] + switches,
+                            cfg.timeout + GRACE)
+    return self.outcome_response(outcome)
+
+
 def _count_lines(cfg, args, what):
     """(count, None) from a line-per-item git-utils listing, or (0, Outcome)
     when it could not run.
@@ -537,7 +721,7 @@ def _count_lines(cfg, args, what):
     form, so these are the raw invocations in the file -- no --output-format
     -- and a failure (no store, unknown key) answers for the whole request."""
     argv = [cfg.git_utils] + list(args)
-    log.info("run: %s", " ".join(args))
+    log.info("run: %s", _shown(args))
     try:
         out = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
                              text=True, timeout=cfg.timeout + GRACE)
@@ -571,12 +755,15 @@ def _strip_paths(doc):
 
 
 Handler.ROUTES = [
-    ("GET",  re.compile(r"^/health$"),                        False, Handler.r_health),
-    ("GET",  re.compile(r"^/repositories$"),                  True,  Handler.r_list),
-    ("POST", re.compile(r"^/repositories/resolve$"),          True,  Handler.r_resolve),
-    ("GET",  re.compile(r"^/repositories/(?P<key>[^/]+)$"),   True,  Handler.r_status),
-    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/update$"),   True, r_update),
-    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/redeploy$"), True, r_redeploy),
+    ("GET",  re.compile(r"^/health$"),                        None,        Handler.r_health),
+    ("GET",  re.compile(r"^/repositories$"),                  SCOPE_READ,  Handler.r_list),
+    ("POST", re.compile(r"^/repositories/resolve$"),          SCOPE_READ,  Handler.r_resolve),
+    ("GET",  re.compile(r"^/repositories/(?P<key>[^/]+)$"),   SCOPE_READ,  Handler.r_status),
+    ("GET",  re.compile(r"^/repositories/(?P<key>[^/]+)/folders$"),  SCOPE_READ,  r_folders),
+    ("GET",  re.compile(r"^/repositories/(?P<key>[^/]+)/folders/(?P<index>[^/]+)/logs?$"),
+                                                              SCOPE_READ,  r_log),
+    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/update$"),   SCOPE_WRITE, r_update),
+    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/redeploy$"), SCOPE_WRITE, r_redeploy),
 ]
 
 

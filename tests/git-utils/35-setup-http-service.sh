@@ -30,6 +30,8 @@ fi
 cleanup() {
     sudo systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
     sudo rm -f "$UNIT_PATH"; sudo systemctl daemon-reload
+    # this trap replaces the harness's own, so the sbin guard is called here
+    sbin_restore
 }
 trap cleanup EXIT
 cleanup                                        # a leftover from an earlier failed run
@@ -59,6 +61,10 @@ check "HTTP_SERVICE=yes by default" "$( [ "$(env_val HTTP_SERVICE)" = "yes" ] &&
 check "a 64-hex token" "$( env_val HTTP_TOKEN | grep -qE '^[0-9a-f]{64}$' && echo 1 || echo 0 )"
 check "defaults for port and timeout" "$( [ "$(env_val HTTP_PORT)" = "4000" ] && [ "$(env_val HTTP_TIMEOUT)" = "180" ] && echo 1 || echo 0 )"
 check "comments only on their own lines" "$( grep -E '^[A-Z_]+=.*#' "$ENV" | grep -q . && echo 0 || echo 1 )"
+# fix 50-06: the read-only token is offered, never generated
+check "99: a fresh .env has the read-only token line, EMPTY" "$( [ "$(grep -c '^HTTP_TOKEN_READONLY=$' "$ENV")" = "1" ] && echo 1 || echo 0 )"
+check "99: and a comment saying how to make one" "$( grep -q '^# *openssl rand -hex 32$' "$ENV" && echo 1 || echo 0 )"
+check "99: only ONE token was generated and printed" "$( [ "$(grep -cE '^  [0-9a-f]{64}$' <<< "$LAST_OUT")" = "1" ] && echo 1 || echo 0 )"
 check "certificate pair generated, key 600" "$( [ -f "$CERT" ] && [ "$(stat -c %a "$KEY")" = "600" ] && echo 1 || echo 0 )"
 TOKEN="$(env_val HTTP_TOKEN)"
 check "token printed once, on this run" "$( printf '%s' "$LAST_OUT" | grep -q "^  $TOKEN$" && echo 1 || echo 0 )"
@@ -121,6 +127,40 @@ set_env HTTP_TIMEOUT soon
 run 1 "non-numeric timeout -> 1" setup
 set_env HTTP_TIMEOUT 180
 check "the unit was never touched: same PID, still active" "$( active && [ "$(unit_pid)" = "$PID1" ] && echo 1 || echo 0 )"
+
+echo "=== 96/97/100 (fix 50-06): the read-only token ==="
+RO="aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff0000000011111111"
+code_as() { curl -sk -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $1" "${@:2}"; }
+PID1="$(unit_pid)"
+set_env HTTP_TOKEN_READONLY short
+run 1 "96: read-only token shorter than 32 -> 1" setup
+check "96: names the variable and the file" \
+    "$( printf '%s' "$LAST_ERR" | grep -q 'HTTP_TOKEN_READONLY' && printf '%s' "$LAST_ERR" | grep -q "$ENV" && echo 1 || echo 0 )"
+set_env HTTP_TOKEN_READONLY "$TOKEN"
+run 1 "97: read-only token equal to the full token -> 1" setup
+check "97: says they must differ" "$( printf '%s' "$LAST_ERR" | grep -q 'must differ from HTTP_TOKEN' && echo 1 || echo 0 )"
+check "97: and does not print the token while saying so" "$( printf '%s%s' "$LAST_ERR" "$LAST_OUT" | grep -q "$TOKEN" && echo 0 || echo 1 )"
+check "96/97: the unit was never touched: same PID, still active" "$( active && [ "$(unit_pid)" = "$PID1" ] && echo 1 || echo 0 )"
+set_env HTTP_TOKEN_READONLY "$RO"
+run 0 "a valid read-only token -> 0" setup
+check "the unit restarted with it" "$( wait_active && [ "$(unit_pid)" != "$PID1" ] && echo 1 || echo 0 )"
+# Through the real unit, where the token arrives by EnvironmentFile=. A write
+# route is asked on purpose: 403 is decided before anything is run, so it
+# shows the token was recognised without needing a store in the unit's home.
+check "the service knows it: 403 on a write route" \
+    "$( [ "$(code_as "$RO" -X POST -d '{}' "$URL/repositories/x/update")" = "403" ] && echo 1 || echo 0 )"
+check "and still answers 401 to a token it does not know" \
+    "$( [ "$(code_as "${RO}x" -X POST -d '{}' "$URL/repositories/x/update")" = "401" ] && echo 1 || echo 0 )"
+check "the read-only token was not printed" "$( printf '%s' "$LAST_OUT" | grep -q "$RO" && echo 0 || echo 1 )"
+# 100: an .env from before the variable existed has no such line at all.
+sed -i '/^HTTP_TOKEN_READONLY=/d' "$ENV"
+SUM="$(md5sum < "$ENV")"
+run 0 "100: an .env without the line -> 0" setup
+check "100: the file is not rewritten -- the line is not added back" \
+    "$( [ "$(md5sum < "$ENV")" = "$SUM" ] && ! grep -q 'HTTP_TOKEN_READONLY' "$ENV" && echo 1 || echo 0 )"
+check "100: the service starts" "$( wait_active && echo 1 || echo 0 )"
+check "100: and has no read-only access: the old token is 401, not 403" \
+    "$( [ "$(code_as "$RO" -X POST -d '{}' "$URL/repositories/x/update")" = "401" ] && echo 1 || echo 0 )"
 
 echo "=== 52: both TLS variables empty is plain http ==="
 set_env HTTP_TLS_CERTIFICATE ''

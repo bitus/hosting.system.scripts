@@ -11,7 +11,7 @@ readonly E_OK=0 E_PRECHECK=1 E_ARGS=2 E_IO=3 E_EXISTS=4 E_NOTFOUND=5
 # shellcheck disable=SC2034  # E_GITFOLDER/E_MISMATCH/E_CMDOUTPUT land with the commands that raise them
 readonly E_GITFOLDER=6 E_MISMATCH=8 E_CMDOUTPUT=10 E_DBFORMAT=90
 # shellcheck disable=SC2034  # the docker codes land with the commands added by fix 50-04
-readonly E_NOCOMPOSE=14 E_NOTRUNNING=16 E_IMAGE=18 E_NOUPDATE=22
+readonly E_NOCOMPOSE=14 E_NOTRUNNING=16 E_NOTDOWN=17 E_IMAGE=18 E_NOUPDATE=22
 
 # What timeout(1) returns when it kills the command it wrapped. Mapped to a
 # domain code by every caller -- a bare 124 tells the user nothing.
@@ -52,6 +52,110 @@ readonly -a FETCH_ARGS=(fetch origin --tags --force --prune --prune-tags)
 # What --ref accepts and what a pin may hold: a commit id or a tag name,
 # never something that could be read as a flag.
 readonly PIN_REGEX='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+
+# folder log (fix 50-06). The maximum is a hard one: a value above it is
+# refused, never clamped, so a caller cannot receive fewer lines than it
+# believes it asked for.
+readonly LOG_TAIL_DEFAULT=100 LOG_TAIL_MAX=1000
+# What --since and --until accept: a timestamp WITH a zone, or a duration back
+# from now. Narrower than docker's own grammar on purpose -- docker also takes
+# a bare date, a zoneless time and unix seconds, and a zoneless time means
+# whatever zone the host happens to be in. Both shapes begin with a digit, so
+# neither can ever be read as a flag.
+readonly LOG_TS_REGEX='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'
+readonly LOG_DUR_REGEX='^([0-9]+[hms])+$'
+# One piece of a duration: leading zeros apart, the number, the unit, the rest.
+readonly LOG_DUR_PIECE='^0*([0-9]*)([hms])(.*)$'
+# The longest duration docker can count: Go holds one as int64 nanoseconds,
+# about 292 years. One second more and docker refuses the value (verified:
+# 9223372036s is taken, 9223372037s is not).
+readonly LOG_DUR_MAX_SECONDS=9223372036
+# LOG_JSON_AWK turns docker's raw `--timestamps` output for ONE service into
+# one JSON object per line. Three things are folded into it, each of which
+# was first tried the obvious way and found wrong (fix 50-06):
+#
+# 1. The shape test. Every line must begin with docker's timestamp -- always
+#    nine fraction digits and always Z (verified on Docker 28 and 29), which
+#    is also what makes a plain string sort chronological. A line in any
+#    other shape ends the program with exit 3: a format change in docker
+#    must not turn into a quietly wrong document. Spelled out position by
+#    position because Debian 12's mawk has no {n} intervals.
+#
+# 2. Chunk timestamps. Docker stores a line in chunks of 16384 BYTES, and
+#    under --timestamps prints a timestamp in front of EVERY chunk, not every
+#    line: a 20 000-byte line comes back as one line with a second timestamp
+#    in the middle of its text (`docker logs` and `compose logs` alike). Left
+#    in, that corrupts exactly the lines most likely to be parsed again -- a
+#    long line is usually a JSON one. Every chunk of a line carries the SAME
+#    timestamp as its head (verified), so the test is exact equality with
+#    the head, not "looks like a timestamp".
+#
+#    A chunk is 16384 bytes of what the container WROTE, not always of what
+#    docker prints. When the boundary falls inside a multi-byte character
+#    docker's own log file already holds U+FFFD for each stray byte -- three
+#    bytes for one -- so a printed chunk is 16384 + 2 per stray byte at either
+#    end, six of them at most. Hence the short search. That damage is in
+#    docker's stored log and cannot be undone here.
+#
+# 3. The JSON itself, built here and NOT by `jq -R`. jq 1.7 reads raw input
+#    through a 4 KiB buffer and validates each bufferful on its own, so a
+#    multi-byte character that straddles a buffer boundary is replaced by
+#    U+FFFD: any line over 4 KiB with non-ASCII text in it could come back
+#    damaged (verified on Debian 13 and Ubuntu 24.04; it hides when the text
+#    happens to align with the buffer). jq's JSON PARSER does not have the
+#    fault, so awk -- byte-transparent under LC_ALL=C -- does the escaping
+#    and jq only ever parses.
+#
+# If docker changes its chunk size, step 2 stops matching and the output
+# degrades to docker's own; suite 36 would say so.
+readonly LOG_CHUNK_BYTES=16384
+readonly LOG_SHAPE_EXIT=3
+# shellcheck disable=SC2016  # an awk program: $0 is awk's, not the shell's
+readonly LOG_JSON_AWK='
+BEGIN { for (i = 1; i < 32; i++) ord[sprintf("%c", i)] = i }
+function is_stamp(s,   i, c) {
+    if (length(s) != 31) return 0
+    for (i = 1; i <= 31; i++) {
+        c = substr(s, i, 1)
+        if (i == 5 || i == 8)        { if (c != "-") return 0 }
+        else if (i == 11)            { if (c != "T") return 0 }
+        else if (i == 14 || i == 17) { if (c != ":") return 0 }
+        else if (i == 20)            { if (c != ".") return 0 }
+        else if (i == 30)            { if (c != "Z") return 0 }
+        else if (i == 31)            { if (c != " ") return 0 }
+        else if (c < "0" || c > "9") return 0
+    }
+    return 1
+}
+function esc(s,   o, c) {
+    o = ""
+    while (match(s, /[\\"\001-\037]/)) {
+        c = substr(s, RSTART, 1)
+        o = o substr(s, 1, RSTART - 1)
+        if (c == "\\")      o = o "\\\\"
+        else if (c == "\"") o = o "\\\""
+        else                o = o sprintf("\\u%04x", ord[c])
+        s = substr(s, RSTART + 1)
+    }
+    return o s
+}
+{
+    head = substr($0, 1, 31)
+    if (!is_stamp(head)) { bad = 1; exit }
+    rest = substr($0, 32); out = ""
+    while (length(rest) > chunk) {
+        cut = 0
+        for (extra = 0; extra <= 12; extra += 2) {
+            if (substr(rest, chunk + extra + 1, 31) == head) { cut = chunk + extra; break }
+        }
+        if (!cut) break
+        out = out substr(rest, 1, cut)
+        rest = substr(rest, cut + 32)
+    }
+    # print, not printf: mawk formats through a fixed-size buffer.
+    print "{\"service\":\"" svc "\",\"timestamp\":\"" substr(head, 1, 30) "\",\"text\":\"" esc(out rest) "\"}"
+}
+END { if (bad) exit shape_exit }'
 
 # The HTTP service (fix 50-05): its data folder beside the store, the unit
 # it runs as, and the defaults setup writes into a fresh .env.
@@ -159,6 +263,8 @@ fold'
 # consumer of PLAIN_ID_PATH splits on the FIRST space.
 readonly PLAIN_ID='.id'
 readonly PLAIN_ID_PATH='.[] | "\(.id) \(.path)"'
+readonly PLAIN_LOG='.lines[] | "\(.timestamp) \(.service) \(.text)"'
+readonly PLAIN_PATH='.path'
 readonly PLAIN_PATH_STATUS='.locations[] | "\(.path) - \(.status.status)" + (if (.status.description // "") == "" then "" else " - \(.status.description)" end)'
 
 readonly OUTPUT_FORMAT_DEFAULT="plain"
@@ -317,6 +423,41 @@ block_delete() {
 
     chmod "$mode" "$tmp"
     mv "$tmp" "$file"
+}
+
+# sbin_dir -- the directory setup puts its symlink in; 1 when there is none.
+# One definition, because `folder move` has to look in the same place setup
+# wrote to.
+sbin_dir() {
+    if [ -d /usr/local/sbin ]; then printf '%s' /usr/local/sbin
+    elif [ -d /usr/sbin ]; then printf '%s' /usr/sbin
+    else return 1
+    fi
+}
+
+# symlink_dangling <link> <sudo> -- 0 when <link> is a symlink whose target is
+# gone. <sudo> is the caller's $SUDO: "" or "sudo".
+#
+# `[ -e link ]` is ALSO false when the target merely cannot be reached by the
+# current user -- a script under another account's 0700 home. Decided as that
+# user, a live symlink into someone else's checkout would look dead and be
+# repointed. So when the caller is using sudo the question is asked as root,
+# which cannot be fooled that way (fix 50-06).
+#
+# sudo exits 1 both when the test is false and when sudo itself could not
+# run, so `test -L` -- already known to be true -- goes first as the control:
+# only a sudo that answers that one correctly is believed about `-e`. A sudo
+# that cannot answer means "not known to be dangling", and the link is left.
+symlink_dangling() {
+    local link="$1" sudo_cmd="${2:-}"
+    [ -L "$link" ] || return 1
+    if [ -z "$sudo_cmd" ]; then
+        [ ! -e "$link" ]
+        return
+    fi
+    # No `-n`: like every other sudo call in setup, this one may prompt.
+    "$sudo_cmd" test -L "$link" 2>/dev/null || return 1
+    ! "$sudo_cmd" test -e "$link" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -861,6 +1002,32 @@ repos_locations_add() {
     printf '%s' "$tmp" | atomic_write "$REPOS_FILE" 600
 }
 
+# repos_locations_move <key> <old> <new> -- <old> becomes <new> in one record.
+#
+# When <old> is no longer listed -- a concurrent `validate --fix` prunes
+# locations whose folder is gone, and for a moment that is exactly what a
+# folder being moved looks like -- <new> is added instead. The entry is
+# rewritten in place rather than dropped and re-made, so anything a later
+# schema keeps beside `path` moves with it. unique_by also SORTS, as
+# repos_locations_add does: a move can change a location's index.
+#
+# A record that has vanished is a failure, not something to create: the
+# `|=` below would otherwise bring into being a record with nothing in it
+# but locations. Returns 1 without writing.
+repos_locations_move() {
+    local tmp
+    tmp="$(jq --arg k "$1" --arg o "$2" --arg n "$3" '
+        if (.repositories | has($k)) | not then error("no such record") else . end
+        | .repositories[$k].locations |= (
+              (. // [])
+              | if any(.[]; .path == $o)
+                then map(if .path == $o then .path = $n else . end)
+                else . + [{path: $n}] end
+              | unique_by(.path))' \
+        "$REPOS_FILE" 2>/dev/null)" || return 1
+    printf '%s' "$tmp" | atomic_write "$REPOS_FILE" 600
+}
+
 # repos_get_images <key>
 # Prints the stored `images` value: the compact JSON array if the field is
 # present, or the literal string "null" if absent. The null/array
@@ -1155,6 +1322,38 @@ compose_running() {
     local loc="$1" out
     out="$(cd "$loc" && run_bounded docker compose ps --status running -q)" || return 2
     [ -n "$out" ]
+}
+
+# compose_has_containers <loc> -- does this project have ANY container?
+#
+#   0  yes, running or not
+#   1  none
+#   2  could not determine (no docker, daemon down, timeout, unparseable project)
+#
+# Not compose_running, and the difference is the whole point (fix 50-06): a
+# STOPPED container still carries the absolute bind-mount paths it was
+# created with. After the folder is moved, `docker compose start` exits 0
+# and docker recreates the old path, empty and owned by root, for the
+# container to write into (verified). Only `down` removes the containers.
+#
+# The wildcard profile is kept although a plain `ps -a` on Compose 5.5 lists
+# a profiled service's container too: one spelling for every compose call
+# in this fix, and older Compose versions are not verified.
+compose_has_containers() {
+    local out
+    docker_available || return 2
+    out="$(cd "$1" && run_bounded docker compose --profile "$COMPOSE_PROFILE_WILDCARD" ps -a -q)" || return 2
+    [ -n "$out" ]
+}
+
+# compose_services <loc> -- the project's service names, one per line.
+#
+# With the wildcard profile: a service behind a profile is absent from a plain
+# `config --services` (verified), and its log would then be unreachable by
+# name and silently missing from the default. Returns docker's own code, or
+# TIMEOUT_EXIT from run_bounded; an unparseable compose file is 1.
+compose_services() {
+    (cd "$1" && run_bounded docker compose --profile "$COMPOSE_PROFILE_WILDCARD" config --services)
 }
 
 # compose_ps_json <loc> -- `docker compose ps` as a JSON array.
@@ -2014,6 +2213,14 @@ HTTP_PORT=$HTTP_PORT_DEFAULT
 # Bearer token, generated by setup. At least $HTTP_TOKEN_MIN characters.
 HTTP_TOKEN=$token
 
+# A second bearer token that may only READ: the GET routes and resolve. It
+# is refused with 403 on update and redeploy. Empty means there is no
+# read-only access. Not generated -- set it yourself and re-run setup:
+#   openssl rand -hex 32
+# At least $HTTP_TOKEN_MIN characters, and not the same as HTTP_TOKEN. It is
+# not a harmless token: container logs are readable with it.
+HTTP_TOKEN_READONLY=
+
 # Seconds. HTTP_TIMEOUT is passed to repo status as -t and bounds the answer
 # for the status and resolve endpoints; the two overrides bound update and
 # redeploy and default to HTTP_TIMEOUT when empty.
@@ -2047,6 +2254,18 @@ http_env_validate() {
     v="$(env_get "$HTTP_ENV_FILE" HTTP_TOKEN)"
     [ "${#v}" -ge "$HTTP_TOKEN_MIN" ] \
         || die "$E_PRECHECK" "HTTP_TOKEN in $HTTP_ENV_FILE must be at least $HTTP_TOKEN_MIN characters (try: openssl rand -hex 32)"
+    # The read-only token (fix 50-06). Empty or absent is the normal state --
+    # an .env written before the variable existed has no such line, and is
+    # never rewritten. The server applies the same two rules at start; they
+    # are checked here so that a bad value stops setup instead of a restart.
+    local ro
+    ro="$(env_get "$HTTP_ENV_FILE" HTTP_TOKEN_READONLY)"
+    if [ -n "$ro" ]; then
+        [ "${#ro}" -ge "$HTTP_TOKEN_MIN" ] \
+            || die "$E_PRECHECK" "HTTP_TOKEN_READONLY in $HTTP_ENV_FILE must be at least $HTTP_TOKEN_MIN characters, or empty (try: openssl rand -hex 32)"
+        [ "$ro" != "$v" ] \
+            || die "$E_PRECHECK" "HTTP_TOKEN_READONLY in $HTTP_ENV_FILE must differ from HTTP_TOKEN: one secret under two names would make the read-only scope meaningless"
+    fi
     for k in HTTP_TIMEOUT HTTP_TIMEOUT_UPDATE HTTP_TIMEOUT_REDEPLOY; do
         v="$(env_get "$HTTP_ENV_FILE" "$k")"
         [ -z "$v" ] && continue
@@ -2191,13 +2410,7 @@ cmd_setup() {
     [ -z "$opt_branch" ] || validate_part "$opt_branch" 1 "branch"
 
     local sbin=""
-    if [ -d /usr/local/sbin ]; then
-        sbin=/usr/local/sbin
-    elif [ -d /usr/sbin ]; then
-        sbin=/usr/sbin
-    else
-        die "$E_PRECHECK" "neither /usr/local/sbin nor /usr/sbin exists"
-    fi
+    sbin="$(sbin_dir)" || die "$E_PRECHECK" "neither /usr/local/sbin nor /usr/sbin exists"
 
     local SUDO=""
     if [ ! -w "$sbin" ]; then
@@ -2213,6 +2426,15 @@ cmd_setup() {
         existing="$(realpath -m "$sbin/git-utils" 2>/dev/null || printf '')"
         if [ "$existing" = "$self" ]; then
             warn "$sbin/git-utils already points here, leaving it"
+        elif symlink_dangling "$sbin/git-utils" "$SUDO"; then
+            # A symlink to a script that EXISTS elsewhere may belong to
+            # another checkout and is not setup's to replace. One whose
+            # target is gone belongs to nothing -- and leaving it is what
+            # made "re-run setup" unable to repair a moved checkout.
+            # shellcheck disable=SC2086  # $SUDO is deliberately unquoted: empty means "no prefix"
+            $SUDO ln -sfn "$self" "$sbin/git-utils" \
+                || die "$E_IO" "cannot repoint $sbin/git-utils at $self"
+            info "$sbin/git-utils pointed at '${existing:-?}', which no longer exists; repointed at $self"
         else
             warn "$sbin/git-utils already exists and points at '${existing:-?}', not '$self'; leaving it"
         fi
@@ -3592,6 +3814,603 @@ cmd_folder_status() {
     exit "$rc"
 }
 
+# --- folder log (fix 50-06) --------------------------------------------------
+
+# What cmd_folder_log parsed, read by fl_run.
+FL_TAIL="" FL_SINCE="" FL_UNTIL="" FL_FILTER=""
+declare -a FL_SERVICES=()
+
+# fl_time_valid <value> -- a zoned timestamp or an h/m/s duration, and one
+# that MEANS something.
+#
+# The two patterns say what a value may look like. Docker also refuses
+# 2026-02-30, an hour of 24 and a duration longer than it can count, and
+# left to docker those came back as 10 -- "docker failed while reading" --
+# for what is the caller's own bad argument. Over HTTP that is a 500 where a
+# 400 belongs (fix 50-06 phase 6). So the ranges are checked here, a little
+# more strictly than docker does: it lets a zone offset run to +24:60.
+fl_time_valid() {
+    local v="$1"
+    if [[ "$v" =~ $LOG_TS_REGEX ]]; then
+        # 10# throughout: 08 and 09 are not octal numbers.
+        local y=$((10#${v:0:4})) mo=$((10#${v:5:2})) d=$((10#${v:8:2}))
+        local h=$((10#${v:11:2})) mi=$((10#${v:14:2})) sec=$((10#${v:17:2}))
+        local dim=31
+        case "$mo" in
+            4|6|9|11) dim=30 ;;
+            2)  dim=28
+                if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then
+                    dim=29
+                fi ;;
+        esac
+        { [ "$mo" -ge 1 ] && [ "$mo" -le 12 ]; } || return 1
+        { [ "$d" -ge 1 ] && [ "$d" -le "$dim" ]; } || return 1
+        { [ "$h" -le 23 ] && [ "$mi" -le 59 ] && [ "$sec" -le 59 ]; } || return 1
+        case "$v" in *Z) return 0 ;; esac
+        local zone="${v: -5}"                      # hh:mm
+        { [ $((10#${zone:0:2})) -le 23 ] && [ $((10#${zone:3:2})) -le 59 ]; } || return 1
+        return 0
+    fi
+    [[ "$v" =~ $LOG_DUR_REGEX ]] || return 1
+    # Summed piece by piece and tested after every piece, so nothing here can
+    # overflow: a piece is at most ten digits once its zeros are gone.
+    local rest="$v" n total=0
+    while [ -n "$rest" ]; do
+        [[ "$rest" =~ $LOG_DUR_PIECE ]] || return 1
+        n="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[3]}"
+        [ "${#n}" -le 10 ] || return 1
+        n=$((10#${n:-0}))
+        case "${BASH_REMATCH[2]}" in
+            h) n=$((n * 3600)) ;;
+            m) n=$((n * 60)) ;;
+        esac
+        total=$((total + n))
+        [ "$total" -le "$LOG_DUR_MAX_SECONDS" ] || return 1
+    done
+    return 0
+}
+
+# fl_run <folder> <tmpfile> -- prints the log document for one compose project.
+#
+# Runs inside a command substitution, so every failure is a plain `die`: it
+# ends the subshell with the right code and the message is already on stderr.
+# <tmpfile> comes from the caller for the same reason -- a file registered
+# for cleanup in here would be forgotten along with the subshell.
+#
+# ONE docker call per service, not one for all. With several services in one
+# call docker either prefixes each line with a container name -- human output
+# to parse -- or, under --no-log-prefix, drops the attribution altogether;
+# and the merged stream is not in time order either (verified). A call per
+# service gives exact attribution, and the sort below gives the order.
+fl_run() {
+    local loc="$1" tmp="$2"
+
+    [ -d "$loc" ] || die "$E_NOTFOUND" "folder not found: $loc"
+    # A filesystem test, and first: a plain folder answers 14 on a host with
+    # no docker at all, rather than complaining about docker.
+    images_is_compose_project "$loc" \
+        || die "$E_NOCOMPOSE" "not a docker compose project: $loc"
+    compose_available || die "$E_PRECHECK" "docker compose is not available"
+    docker_daemon_ok  || die "$E_PRECHECK" "cannot reach the docker daemon"
+
+    local listed rc=0
+    listed="$(compose_services "$loc")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        [ "$rc" -ne "$TIMEOUT_EXIT" ] \
+            || die "$E_PRECHECK" "timed out reading the compose project in $loc"
+        die "$E_PRECHECK" "cannot read the compose project in $loc"
+    fi
+
+    local -a want=()
+    local svc
+    if [ "${#FL_SERVICES[@]}" -gt 0 ]; then
+        for svc in "${FL_SERVICES[@]}"; do
+            # The whole line, never a substring: asking for `web` must not be
+            # satisfied by a project that only has `web2`.
+            # And never a name with a newline in it: grep reads such a
+            # pattern as SEVERAL, so $'nosuch\nweb' passed as `web` and then
+            # failed inside docker as a 10.
+            { [[ "$svc" != *$'\n'* ]] && grep -qxF -- "$svc" <<< "$listed"; } \
+                || die "$E_NOTFOUND" "no service '$svc' in the compose project at $loc"
+            want+=("$svc")
+        done
+    else
+        mapfile -t want <<< "$listed"
+    fi
+
+    # An array, not a string: with IFS=$'\n\t' a space-joined string would
+    # reach docker as one argument.
+    local -a targs=()
+    [ -z "$FL_SINCE" ] || targs+=(--since "$FL_SINCE")
+    [ -z "$FL_UNTIL" ] || targs+=(--until "$FL_UNTIL")
+
+    : > "$tmp" || die "$E_IO" "cannot write $tmp"
+    for svc in ${want[@]+"${want[@]}"}; do
+        [ -n "$svc" ] || continue
+        rc=0
+        # Docker applies --tail PER CONTAINER (verified), so every service is
+        # asked for the full count and the merged result is cut afterwards:
+        # the last N of the project are necessarily among them.
+        #
+        # Straight from docker into awk into the file: the lines are never
+        # held in a shell variable. pipefail is what carries docker's code,
+        # or run_bounded's 124, out past awk; see LOG_JSON_AWK for why awk
+        # writes the JSON. A service that has logged nothing, or whose
+        # containers are gone after `down`, simply adds no lines.
+        (cd "$loc" && run_bounded docker compose --profile "$COMPOSE_PROFILE_WILDCARD" logs \
+                --no-color --no-log-prefix --timestamps --tail "$FL_TAIL" \
+                ${targs[@]+"${targs[@]}"} "$svc") \
+            | LC_ALL=C awk -v chunk="$LOG_CHUNK_BYTES" -v svc="$svc" \
+                  -v shape_exit="$LOG_SHAPE_EXIT" "$LOG_JSON_AWK" >> "$tmp" || rc=$?
+        # Three different facts: "took too long" is 1, the other two are 10.
+        case "$rc" in
+            0) ;;
+            "$TIMEOUT_EXIT")
+                die "$E_PRECHECK" "timed out reading the log of service '$svc'" ;;
+            "$LOG_SHAPE_EXIT")
+                die "$E_CMDOUTPUT" "docker returned a log line in an unexpected shape for service '$svc'" ;;
+            *)  die "$E_CMDOUTPUT" "docker could not read the log of service '$svc'" ;;
+        esac
+    done
+
+    # The lines travel by file and pipe, NEVER through an argv: a thousand of
+    # them in --argjson exceeds Linux's 128 KiB limit on a single argument --
+    # on a busy project, never on a fixture. The filter runs AFTER the cut,
+    # so it works inside the tail window. sort_by is stable: equal timestamps
+    # keep service order.
+    jq -s -c --argjson n "$FL_TAIL" --arg f "$FL_FILTER" '
+            sort_by(.timestamp) | .[(0 - $n):]
+            | if $f == "" then . else map(select(.text | contains($f))) end' "$tmp" \
+        | jq -c --arg p "$loc" --argjson st "$(status_obj 0 "Ok")" \
+            '{path: $p, status: $st, lines: .}' \
+        || die "$E_CMDOUTPUT" "could not assemble the log document"
+}
+
+cmd_folder_log() {
+    local args=() timeout="$STATUS_TIMEOUT_DEFAULT"
+    local since_given=0 until_given=0 filter_given=0
+    FL_TAIL="$LOG_TAIL_DEFAULT"; FL_SINCE=""; FL_UNTIL=""; FL_FILTER=""; FL_SERVICES=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) help_folder_log; exit 0 ;;
+            --tail)
+                [ $# -ge 2 ] || die "$E_ARGS" "--tail requires a value"
+                FL_TAIL="$2"; shift 2 ;;
+            --tail=*) FL_TAIL="${1#*=}"; shift ;;
+            --since)
+                [ $# -ge 2 ] || die "$E_ARGS" "--since requires a value"
+                FL_SINCE="$2"; since_given=1; shift 2 ;;
+            --since=*) FL_SINCE="${1#*=}"; since_given=1; shift ;;
+            --until)
+                [ $# -ge 2 ] || die "$E_ARGS" "--until requires a value"
+                FL_UNTIL="$2"; until_given=1; shift 2 ;;
+            --until=*) FL_UNTIL="${1#*=}"; until_given=1; shift ;;
+            --service)
+                [ $# -ge 2 ] || die "$E_ARGS" "--service requires a value"
+                [ -n "$2" ] || die "$E_ARGS" "--service must not be empty"
+                FL_SERVICES+=("$2"); shift 2 ;;
+            --service=*)
+                [ -n "${1#*=}" ] || die "$E_ARGS" "--service must not be empty"
+                FL_SERVICES+=("${1#*=}"); shift ;;
+            --filter)
+                [ $# -ge 2 ] || die "$E_ARGS" "--filter requires a value"
+                FL_FILTER="$2"; filter_given=1; shift 2 ;;
+            --filter=*) FL_FILTER="${1#*=}"; filter_given=1; shift ;;
+            -t|--timeout)
+                [ $# -ge 2 ] || die "$E_ARGS" "--timeout requires a value"
+                timeout="$2"; shift 2 ;;
+            --timeout=*) timeout="${1#*=}"; shift ;;
+            --output-format)
+                [ $# -ge 2 ] || die "$E_ARGS" "--output-format requires a value"
+                output_format_set "$2"; shift 2 ;;
+            --output-format=*) output_format_set "${1#*=}"; shift ;;
+            --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
+            -*) die "$E_ARGS" "unknown flag: $1" ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    [ "${#args[@]}" -le 1 ] || die "$E_ARGS" "unexpected argument: ${args[1]}"
+    timeout_validate "$timeout" "--timeout"
+
+    # Validated here and not left to docker, which accepts `--tail abc`
+    # silently and returns the whole log (verified, exit 0). The length test
+    # comes before any arithmetic so an absurdly long number is a 2 and not a
+    # shell error; 10# keeps a leading zero from being read as octal.
+    case "$FL_TAIL" in
+        ""|*[!0-9]*) die "$E_ARGS" "--tail must be a whole number from 1 to $LOG_TAIL_MAX" ;;
+    esac
+    [ "${#FL_TAIL}" -le 6 ] || die "$E_ARGS" "--tail must be a whole number from 1 to $LOG_TAIL_MAX"
+    FL_TAIL=$((10#$FL_TAIL))
+    { [ "$FL_TAIL" -ge 1 ] && [ "$FL_TAIL" -le "$LOG_TAIL_MAX" ]; } \
+        || die "$E_ARGS" "--tail must be a whole number from 1 to $LOG_TAIL_MAX"
+
+    local hint="expected a real timestamp with a zone, such as 2026-11-23T18:00:55Z, or a duration such as 10m or 1h30m"
+    if [ "$since_given" -eq 1 ]; then
+        fl_time_valid "$FL_SINCE" || die "$E_ARGS" "invalid --since: '$FL_SINCE' ($hint)"
+    fi
+    if [ "$until_given" -eq 1 ]; then
+        fl_time_valid "$FL_UNTIL" || die "$E_ARGS" "invalid --until: '$FL_UNTIL' ($hint)"
+    fi
+    if [ "$filter_given" -eq 1 ]; then
+        [ -n "$FL_FILTER" ] || die "$E_ARGS" "--filter must not be empty"
+    fi
+
+    # precheck_common only. No precheck_store: this command reads docker and
+    # nothing else, and a command that never reads the store must not fail on
+    # the store's state -- or on there being no store at all.
+    precheck_common
+
+    [ "$DEADLINE" -gt 0 ] || deadline_set "$timeout"
+
+    local loc tmp doc
+    loc="$(folder_resolve "${args[0]:-}")"
+    tmp="$(mktemp "${TMPDIR:-/tmp}/git-utils-log.XXXXXX")" \
+        || die "$E_IO" "cannot create a temporary file"
+    CLEANUP_TMPFILES+=("$tmp")
+    doc="$(fl_run "$loc" "$tmp")" || exit $?
+    render_output "$doc" "$PLAIN_LOG"
+}
+
+# --- folder move (fix 50-06) -------------------------------------------------
+
+# fm_is_submodule <folder> -- 0 for a submodule checkout.
+#
+# A submodule's `.git` is a file, like a linked worktree's, but it points
+# into its superproject's .git/modules by a RELATIVE path and `git worktree
+# repair` does not know it. A non-empty superproject is the test (verified
+# against a main worktree, a linked one and a submodule).
+fm_is_submodule() {
+    local sup
+    sup="$(git -C "$1" rev-parse --show-superproject-working-tree 2>/dev/null)" || return 1
+    [ -n "$sup" ]
+}
+
+# fm_needs_repair <folder> -- 0 when moving it breaks git's worktree links.
+#
+# Linked worktrees store absolute paths in BOTH directions. Either this is a
+# linked one (`.git` is a file) or it is a main worktree that has some.
+fm_needs_repair() {
+    [ ! -f "$1/.git" ] || return 0
+    [ -d "$1/.git" ] || return 1
+    local n
+    n="$(git -C "$1" worktree list --porcelain 2>/dev/null | grep -c '^worktree ')" || true
+    [ "${n:-0}" -gt 1 ]
+}
+
+# fm_blocker <folder> -- prints the first path under <folder> that a
+# cross-filesystem move by this user would get wrong; nothing when there is
+# none.
+#
+# Across filesystems `mv` is a copy followed by a removal, made by an
+# ordinary user, and each clause below is one way that leaves TWO partial
+# trees (all verified on the lab VM):
+#
+#   not owned by me        the copy completes with ME as owner, then the
+#                          removal fails -- and the complete-looking copy
+#                          has the wrong owner on exactly the files a
+#                          database container needs to own
+#   unreadable             the copy stops halfway
+#   a directory I cannot   the copy completes, the removal cannot unlink
+#   enter or write to      what is inside
+#
+# Symlinks are exempt from the readable test: -readable follows the link, so
+# a dangling one -- ordinary in a repository -- would be reported.
+fm_blocker() {
+    find "$1" \( ! -uid "$(id -u)" \
+                 -o \( ! -type l ! -readable \) \
+                 -o \( -type d \( ! -executable -o ! -writable \) \) \) \
+              -print -quit 2>/dev/null
+}
+
+# --- the scripts checkout ---
+#
+# The folder being moved may be the one the installed tools run from. Three
+# things on the host then name the old path: the sbin symlinks, the shortcut
+# lines in ~/.bashrc, and the service unit. All three are written by the two
+# `setup` commands, so nothing here rewrites them -- the setups are re-run
+# from the new place, and phase 1's rule (a dangling sbin symlink is
+# repointed) is what lets them succeed.
+#
+# What decides it is what is INSTALLED from the folder, not where this
+# script happens to be running from. The description said the latter; the
+# facts are a superset. Run from a second checkout, the same move would
+# otherwise leave the host's symlink dangling and its unit pointing nowhere.
+
+# fm_link_into <tool> <folder> -- prints the sbin symlink's own text when it
+# names a path under <folder>; 1 otherwise.
+#
+# readlink, never realpath: after the move the link is dangling, and only
+# its text still says where the tool was, which is also where it now is --
+# <new folder> plus whatever followed <folder>.
+fm_link_into() {
+    local sbin text
+    sbin="$(sbin_dir)" || return 1
+    [ -L "$sbin/$1" ] || return 1
+    text="$(readlink -- "$sbin/$1")" || return 1
+    case "$text" in
+        "$2"/*) printf '%s' "$text"; return 0 ;;
+    esac
+    return 1
+}
+
+# fm_unit_script <folder> -- prints the installed unit's GIT_UTILS when that
+# script lives under <folder>; 1 otherwise, including when no unit exists.
+fm_unit_script() {
+    [ -f "$HTTP_UNIT_PATH" ] || return 1
+    local v
+    v="$(sed -n 's/^Environment=GIT_UTILS=//p' "$HTTP_UNIT_PATH" 2>/dev/null | tail -n 1)" || return 1
+    case "$v" in
+        "$1"/*) printf '%s' "$v"; return 0 ;;
+    esac
+    return 1
+}
+
+# fm_unit_resume <sudo> -- start the unit again after a move that did not
+# happen. Never fatal: the caller is already on its way out with the reason.
+fm_unit_resume() {
+    # shellcheck disable=SC2086  # $1 is "" or "sudo": empty means "no prefix"
+    $1 systemctl start "$HTTP_UNIT_NAME" >&2 \
+        || warn "$HTTP_UNIT_NAME was stopped for the move and could not be started again; run: sudo systemctl start $HTTP_UNIT_NAME"
+}
+
+# fm_mount <path> -- the mount point <path> lives on.
+fm_mount() { df --output=target -- "$1" 2>/dev/null | tail -n 1; }
+
+# cmd_folder_move <path> <target_root>
+#
+# Nothing is changed until every check has passed, and the checks are in the
+# order the description lists them. After that there are exactly two things
+# to keep together -- where the folder is and where the record says it is --
+# so every failure past the move either puts the folder back or says, in so
+# many words, which of the two is where.
+cmd_folder_move() {
+    local args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) help_folder_move; exit 0 ;;
+            --output-format)
+                [ $# -ge 2 ] || die "$E_ARGS" "--output-format requires a value"
+                output_format_set "$2"; shift 2 ;;
+            --output-format=*) output_format_set "${1#*=}"; shift ;;
+            --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
+            -*) die "$E_ARGS" "unknown flag: $1" ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    [ "${#args[@]}" -eq 2 ] \
+        || die "$E_ARGS" "expected a folder and a target root: git-utils folder move <path> <target_root>"
+    # Every other folder command reads a missing path as "the current
+    # folder". Here that would turn `folder move "$UNSET" /opt/docker` into
+    # moving whatever folder the shell happens to be in.
+    [ -n "${args[0]}" ] || die "$E_ARGS" "<path> must not be empty"
+    [ -n "${args[1]}" ] || die "$E_ARGS" "<target_root> must not be empty"
+
+    precheck_common
+    precheck_store
+
+    local src root dst key
+    src="$(folder_resolve "${args[0]}")"
+    root="$(realpath -m -- "${args[1]}")"
+
+    # 1, 2 -- the folder, and the record that names it
+    [ -d "$src" ] || die "$E_NOTFOUND" "folder not found: $src"
+    key="$(repos_find_by_location "$src" || true)"
+    [ -n "$key" ] \
+        || die "$E_NOTFOUND" "not a recorded location: $src (an unregistered folder is moved with plain mv)"
+
+    # 3, 4 -- the target root
+    [ -d "$root" ] || die "$E_NOTFOUND" "target root not found, or not a folder: $root"
+    { [ -w "$root" ] && [ -x "$root" ]; } || die "$E_IO" "target root is not writable: $root"
+    # Not in the description's list, added with it in mind: taking a folder
+    # out of its parent needs write permission ON THE PARENT. On the same
+    # filesystem mv would simply fail; across filesystems it copies
+    # everything, empties the source, and only then finds it cannot remove
+    # the last directory (verified).
+    [ -w "$(dirname -- "$src")" ] \
+        || die "$E_IO" "cannot take $src out of its parent folder: $(dirname -- "$src") is not writable"
+
+    # 5, 6 -- where it would land
+    case "$root/" in
+        "$src"/*) die "$E_ARGS" "the target root is inside the folder being moved: $root" ;;
+    esac
+    dst="${root%/}/$(basename -- "$src")"
+    [ "$dst" != "$src" ] || die "$E_EXISTS" "$src is already in $root"
+    # -L as well: a dangling symlink at the destination is still in the way.
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        die "$E_EXISTS" "destination already exists: $dst"
+    fi
+
+    # 7 -- a submodule has no repair; refuse before anything moves
+    ! fm_is_submodule "$src" \
+        || die "$E_GITFOLDER" "$src is a submodule checkout and cannot be moved on its own; move its superproject"
+
+    # The store, before anything moves. The write happens AFTER the move, and
+    # a store that plainly cannot be written must not cost a move and a move
+    # back. atomic_write needs the directory, not the file.
+    { store_lock_writable && [ -w "$(dirname -- "$REPOS_FILE")" ]; } \
+        || die "$E_IO" "the store is not writable: $REPOS_FILE"
+
+    # 8 -- the compose project. A folder with no compose file is not one, and
+    # docker is never asked about it.
+    if images_is_compose_project "$src"; then
+        local crc=0
+        deadline_set "$STATUS_TIMEOUT_DEFAULT"
+        compose_has_containers "$src" || crc=$?
+        # Cleared HERE, before the move and on every path to it: run_bounded
+        # must never be able to reach mv. A copy killed halfway is the
+        # outcome all of these checks exist to prevent.
+        deadline_clear
+        case "$crc" in
+            1) ;;
+            0) die "$E_NOTDOWN" "the compose project in $src still has containers; run 'docker compose down' there first ('stop' is not enough)" ;;
+            *) die "$E_PRECHECK" "cannot determine whether the compose project in $src has containers (docker missing or unreachable, the compose file unreadable, or no answer within ${STATUS_TIMEOUT_DEFAULT}s)" ;;
+        esac
+    fi
+
+    # 9 -- crossing filesystems. Root is exempt: its copy keeps owners.
+    #
+    # "Crossing" is decided by the device number AND the mount point, because
+    # neither is enough alone. Two mounts of one filesystem -- a bind mount --
+    # share a device number, yet rename(2) between them fails with EXDEV and
+    # mv falls back to a copy (verified by inode). Two btrfs subvolumes share
+    # a mount point and differ in device. When the mount point cannot be
+    # read, the move is treated as a copy: the stricter answer costs a check.
+    local cross=0 sdev rdev smnt rmnt bad
+    sdev="$(stat -c %d -- "$src")"  || die "$E_IO" "cannot examine $src"
+    rdev="$(stat -c %d -- "$root")" || die "$E_IO" "cannot examine $root"
+    smnt="$(fm_mount "$src")"  || smnt=""
+    rmnt="$(fm_mount "$root")" || rmnt=""
+    if [ "$sdev" != "$rdev" ] || [ -z "$smnt" ] || [ "$smnt" != "$rmnt" ]; then cross=1; fi
+    if [ "$cross" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+        bad="$(fm_blocker "$src")" || die "$E_IO" "cannot examine $src"
+        if [ -n "$bad" ]; then
+            printf 'error: %s is on another filesystem or mount, and this account cannot move all of %s there intact.\n' "$root" "$src" >&2
+            printf '       First path in the way: %s\n' "$bad" >&2
+            printf '       (not owned by %s, not readable, or a folder that cannot be entered or written to)\n' "$(id -un)" >&2
+            printf '       By hand:  sudo mv -T -- %q %q\n' "$src" "$dst" >&2
+            printf '                 git-utils validate --fix    # drops the dead location\n' >&2
+            printf '                 git-utils folder adopt %q\n' "$dst" >&2
+            exit "$E_IO"
+        fi
+    fi
+
+    # 10 -- the scripts checkout. What is installed from this folder, read
+    # now: after the move the symlinks dangle and say nothing but their text.
+    local gu_link ss_link unit_gu gu_new="" ss_new="" fm_sudo=""
+    gu_link="$(fm_link_into git-utils "$src")"    || gu_link=""
+    ss_link="$(fm_link_into system-setup "$src")" || ss_link=""
+    unit_gu="$(fm_unit_script "$src")"            || unit_gu=""
+    # Where each script will be: the new folder plus the same tail.
+    if   [ -n "$gu_link" ]; then gu_new="$dst${gu_link#"$src"}"
+    elif [ -n "$unit_gu" ]; then gu_new="$dst${unit_gu#"$src"}"
+    fi
+    [ -z "$ss_link" ] || ss_new="$dst${ss_link#"$src"}"
+    if [ -n "$gu_new$ss_new" ] && [ "$(id -u)" -ne 0 ]; then
+        local need_sudo=0 sbin
+        [ -z "$unit_gu" ] || need_sudo=1
+        sbin="$(sbin_dir)" || sbin=""
+        if [ -n "$gu_link$ss_link" ] && [ ! -w "$sbin" ]; then need_sudo=1; fi
+        if [ "$need_sudo" -eq 1 ]; then
+            # Now, not after the move: without sudo the setups cannot
+            # repoint anything, and the host would be left with a moved
+            # checkout and nothing that finds it.
+            command -v sudo >/dev/null 2>&1 \
+                || die "$E_PRECHECK" "$src is where the installed tools run from; putting them back in place after the move needs sudo, which is not available"
+            fm_sudo="sudo"
+        fi
+    fi
+
+    # Captured before the move: afterwards git may not be able to answer.
+    local repair=0
+    ! fm_needs_repair "$src" || repair=1
+
+    # The service runs a script that is about to disappear from under it. It
+    # is stopped last of all -- every check has passed -- and started again
+    # on each path below where the folder ends up back where it was.
+    local stopped=0 state=""
+    if [ -n "$unit_gu" ] && command -v systemctl >/dev/null 2>&1; then
+        # 3 is "inactive" and 4 "no such unit": both mean nothing to stop.
+        # "activating" is the ten seconds between a crash and its restart.
+        state="$(systemctl is-active "$HTTP_UNIT_NAME" 2>/dev/null)" || true
+        case "$state" in
+            active|activating|reloading)
+                printf 'note: stopping %s: it runs from the folder being moved\n' "$HTTP_UNIT_NAME" >&2
+                # shellcheck disable=SC2086  # $fm_sudo is "" or "sudo"
+                $fm_sudo systemctl stop "$HTTP_UNIT_NAME" >&2 \
+                    || die "$E_PRECHECK" "could not stop $HTTP_UNIT_NAME; nothing was moved"
+                stopped=1 ;;
+        esac
+    fi
+
+    # --- the move ------------------------------------------------------------
+    # -T so the folder is never moved INSIDE a destination that appeared in
+    # the meantime. It is not the guard against an existing destination --
+    # check 6 is: -T refuses a file or a non-empty directory but silently
+    # replaces an empty one (verified). -n is worse than useless: onto an
+    # empty directory it reports success having moved nothing.
+    [ "$cross" -eq 0 ] \
+        || printf 'note: %s is on another filesystem or mount; this is a copy and may take a while\n' "$root" >&2
+    if ! mv -T -- "$src" "$dst" >&2; then
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            # Only reachable across filesystems. Do NOT call the destination
+            # partial: mv removes the source after a complete copy, so which
+            # of the two is whole depends on which step failed.
+            [ "$stopped" -eq 0 ] || warn "$HTTP_UNIT_NAME was stopped for the move and is left stopped"
+            die "$E_IO" "could not move $src to $dst, and both now exist. mv removes the source only after a complete copy: if $src still has all of its content, $dst is a partial copy to remove; otherwise compare the two before removing either. The record still says $src"
+        fi
+        [ "$stopped" -eq 0 ] || fm_unit_resume "$fm_sudo"
+        die "$E_IO" "could not move $src to $dst; nothing was changed"
+    fi
+
+    # --- the record ----------------------------------------------------------
+    # The SOFT lock: store_lock dies, and a die here would leave the folder in
+    # one place and the record in the other with nobody left to put it back.
+    # The lock is taken for the write only, never across the move -- writers
+    # wait LOCK_WAIT and then fail, and a copy can take minutes.
+    local wrote=0
+    if store_lock_soft; then
+        if repos_locations_move "$key" "$src" "$dst"; then wrote=1; fi
+        store_unlock_soft
+    fi
+    if [ "$wrote" -ne 1 ]; then
+        if mv -T -- "$dst" "$src" >&2; then
+            [ "$stopped" -eq 0 ] || fm_unit_resume "$fm_sudo"
+            die "$E_IO" "could not update $REPOS_FILE (locked by another command, or no longer writable); the folder was moved back to $src"
+        fi
+        [ "$stopped" -eq 0 ] || warn "$HTTP_UNIT_NAME was stopped for the move and is left stopped"
+        die "$E_IO" "could not update $REPOS_FILE, and could not move the folder back either: the folder is at $dst while the record still says $src. Run 'git-utils validate --fix' and then 'git-utils folder adopt $dst'"
+    fi
+
+    # --- git's own absolute paths ---------------------------------------------
+    local rc=0 st
+    st="$(status_obj 0 "Ok" "Moved")"
+    if [ "$repair" -eq 1 ]; then
+        if ! git -C "$dst" worktree repair >&2; then
+            # The folder is moved and the record is right; what is broken is
+            # git's link between worktrees, and that has a one-line remedy.
+            printf 'error: %s was moved and its record updated, but git could not repair its worktree links; run: git -C %q worktree repair\n' \
+                "$dst" "$dst" >&2
+            rc="$E_CMDOUTPUT"
+            st="$(status_obj "$E_CMDOUTPUT" "Failed" "Moved, but git worktree repair failed")"
+        fi
+    fi
+
+    # --- the tools that were installed from here -------------------------------
+    # A tool that was never set up from this checkout is not set up by moving
+    # it. Flagless: setup reads GH_DEFAULT_ORG and GH_DEFAULT_BRANCH back out
+    # of its own ~/.bashrc block, so the operator's defaults survive; and
+    # with HTTP_SERVICE=yes it re-renders the unit and restarts it, so
+    # "start the service again" needs no code here. Their output goes to
+    # stderr -- stdout belongs to the document. Both run even when the first
+    # fails: they are independent, and the first failure is the exit code.
+    local tool script src_rc
+    for tool in git-utils system-setup; do
+        case "$tool" in
+            git-utils) script="$gu_new" ;;
+            *)         script="$ss_new" ;;
+        esac
+        [ -n "$script" ] || continue
+        printf 'note: running %s setup from its new place, %s\n' "$tool" "$(dirname -- "$script")" >&2
+        src_rc=0
+        bash "$script" setup >&2 || src_rc=$?
+        [ "$src_rc" -ne 0 ] || continue
+        printf 'error: %s was moved and its record updated, but %s setup failed there (exit %s); once the cause is dealt with, run: bash %q setup\n' \
+            "$dst" "$tool" "$src_rc" "$script" >&2
+        if [ "$rc" -eq 0 ]; then
+            rc="$src_rc"
+            st="$(status_obj "$src_rc" "Failed" "Moved, but $tool setup failed")"
+        fi
+    done
+
+    # A document whenever the folder was moved -- which includes the failed
+    # repair and a failed setup, so that
+    # `cd "$(git-utils folder move . /opt/docker)"` still lands in the right
+    # place.
+    render_output "$(jq -nc --arg r "$key" --arg f "$src" --arg p "$dst" --argjson st "$st" \
+        '{repo: $r, from: $f, path: $p, status: $st}')" "$PLAIN_PATH"
+    exit "$rc"
+}
+
 cmd_validate() {
     local args=()
     local fix=0
@@ -3858,14 +4677,17 @@ cmd_repo_folders() {
         [ "${#args[@]}" -eq 0 ] || die "$E_ARGS" "--all takes no repo argument"
         # to_entries keeps the store's key order, and locations[] keeps
         # theirs, so the listing is stable between runs.
+        # index restarts with each repo: it is a position among ONE record's
+        # locations, which is how the HTTP service addresses a folder.
         doc="$(jq -c '[.repositories | to_entries[] | .key as $k
-                       | .value.locations[]? | {id: $k, path: .path}]' "$REPOS_FILE")"
+                       | (.value.locations // []) | to_entries[]
+                       | {index: .key, id: $k, path: .value.path}]' "$REPOS_FILE")"
     else
         [ "${#args[@]}" -eq 1 ] || die "$E_ARGS" "this command needs a repo key or full repo name, or --all"
         resolve_repo_target "${args[0]}"
         repos_resolve
-        doc="$(jq -c --arg k "$REC_KEY" '[.repositories[$k].locations[]?
-                       | {id: $k, path: .path}]' "$REPOS_FILE")"
+        doc="$(jq -c --arg k "$REC_KEY" '[(.repositories[$k].locations // []) | to_entries[]
+                       | {index: .key, id: $k, path: .value.path}]' "$REPOS_FILE")"
     fi
 
     # An existing repo with no locations is an empty array and exit 0.
@@ -3931,8 +4753,11 @@ Usage:
   git-utils folder update [<path>] [--ref <rev> | --latest] [--dry-run]
   git-utils folder redeploy [<path>] [-i] [-t <s>] [--dry-run]
   git-utils folder status [<path>]
+  git-utils folder log [<path>] [--tail <n>] [--since <t>] [--until <t>]
+                       [--service <name>]... [--filter <text>] [-t <s>]
   git-utils folder validate [<path>] [-c <check>]
   git-utils folder adopt [<path>] [-n <id>]
+  git-utils folder move <path> <target_root>
 
   git-utils validate [--fix]
 
@@ -3955,6 +4780,7 @@ Aliases:
   git-utils repos ...              same as 'git-utils repo ...'
   git-utils update ...             same as 'git-utils folder update ...'
   git-utils folder repository ...  same as 'git-utils folder repo ...'
+  git-utils folder logs ...        same as 'git-utils folder log ...'
 
 There is no 'folders' alias; the folder group is spelled out in full.
 
@@ -4213,12 +5039,129 @@ including when the folder is simply not a compose project.
 EOF
 }
 
+help_folder_log() {
+    cat << 'EOF'
+git-utils folder log [<path>] [--tail <n>] [--since <time>] [--until <time>]
+                     [--service <name>]... [--filter <text>]
+                     [-t|--timeout <s>] [--output-format json|text|yaml|plain]
+
+Prints the recent log lines of one compose project, every service merged
+into time order. With no argument the current folder is used. Also available
+as 'git-utils folder logs'.
+
+  --tail <n>        the last n lines of the PROJECT, 1-1000 (default 100)
+  --since <time>    only lines at or after this time
+  --until <time>    only lines at or before this time
+  --service <name>  only this service; may be given more than once
+  --filter <text>   only lines containing this text: literal, case-sensitive
+  -t, --timeout <s> budget for the whole command (default 60)
+
+A <time> is a timestamp with a zone -- 2026-11-23T18:00:55Z, or with
++02:00 -- or a duration back from now: 90s, 10m, 1h30m. Nothing else is
+accepted: a time without a zone would mean whatever zone this host is in.
+The value must also exist: 2026-02-30 and an hour of 24 are refused, and so
+is a duration longer than docker can count, about 292 years.
+Every timestamp this command prints is valid input, and both bounds are
+inclusive, so a line used as --since comes back as the first line.
+
+--filter works INSIDE the tail window: '--tail 100 --filter ERROR' is the
+ERROR lines among the last 100, not the last 100 ERROR lines. To look further
+back than 1000 lines, narrow with --since and --until.
+
+Fewer than n lines can come back even when more exist: docker stores a line
+longer than 16 KiB in pieces and counts each piece towards its own limit.
+Such a line is put back together here, but when the limit falls inside one,
+the FIRST line returned is only its tail end. --tail above 1000 is refused
+rather than quietly reduced.
+
+Reads docker and nothing else -- the folder need not be a repo git-utils
+knows. The plain form is '<timestamp> <service> <text>', one line each.
+
+  0   a document, with any number of lines including none
+  1   docker could not be asked, or the timeout expired
+  2   an invalid argument
+  5   the folder does not exist, or a named service is not in the project
+  10  docker failed while reading, or printed a line in an unexpected shape
+  14  the folder is not a compose project
+
+Stopped containers keep their logs; 'docker compose down' removes them, and
+the result is then an empty list, not an error.
+EOF
+}
+
+help_folder_move() {
+    cat << 'EOF'
+git-utils folder move <path> <target_root>
+                      [--output-format json|text|yaml|plain]
+
+Moves a recorded checkout into another parent folder and updates its record.
+Both arguments are required. The folder keeps its name: the destination is
+always <target_root>/<name of path>. That is deliberate -- compose derives
+the project name from the folder name, so keeping it is what keeps the
+project's volumes and networks attached.
+
+  git-utils folder move . /opt/docker
+  git-utils folder move ~/docker/my_repo /opt/docker
+  cd "$(git-utils folder move . /opt/docker)"
+
+Nothing is changed unless every check passes:
+
+  * <path> is a folder some record lists; <target_root> is a writable folder
+    that is not inside it, and nothing exists at the destination
+  * a compose project has NO containers, running or stopped. Run
+    'docker compose down' first; 'stop' is not enough -- a stopped container
+    keeps the old absolute paths, and starting it after the move makes docker
+    recreate the old folder, empty and owned by root
+  * when the target is on another filesystem or mount the move is a copy:
+    everything in the folder must be owned by you, readable, and in folders
+    you can write to. Otherwise the message gives the 'sudo mv' route
+  * a submodule checkout is refused; move its superproject
+
+The containers are not stopped or started for you: 'down', move, 'up -d'.
+The target root is not created either: 'system-setup docker --home <path>'
+is what makes a workspace, and points DOCKER_HOME at it.
+
+What a move cannot fix: bind mounts written as ABSOLUTE paths in a compose
+file or .env still name the old folder. Relative ones (./data) follow it.
+A shell whose working directory was the folder is left in a path that no
+longer exists -- hence the plain output, which is the new path alone.
+
+The record is updated after the move; if that fails the folder is moved
+back. Linked git worktrees are repaired with 'git worktree repair'. A
+location's index in 'repo folders' can change, since locations are sorted.
+
+Moving the checkout git-utils and system-setup are installed from is
+handled: the HTTP service is stopped first, and after the move each tool
+whose sbin symlink (or unit) pointed into the folder has its 'setup' re-run
+from the new place -- which repoints the symlink, rewrites the shortcut
+lines in ~/.bashrc and restarts the service. That needs sudo. Already-open
+shells need 'source ~/.bashrc'. If a setup fails the exit code is that
+setup's, the folder stays moved, and the message names the command to run.
+
+  0   moved, record updated
+  1   could not determine whether the compose project has containers;
+      sudo is needed for the scripts checkout and is not available
+  2   wrong number of arguments; the target root is inside the folder
+  3   target root or store not writable; content that cannot be moved
+      intact across filesystems; mv failed; the record could not be updated
+  4   the destination already exists
+  5   the folder or the target root is missing; the folder is not recorded
+  6   a submodule checkout
+  10  moved and recorded, but 'git worktree repair' failed
+  17  the compose project still has containers
+EOF
+}
+
 help_setup() {
     cat << 'EOF'
 git-utils setup [-o|--default-org <org>] [-b|--default-branch <branch>]
 
 Installs git-utils as a symlink in /usr/local/sbin (or /usr/sbin) and
 configures GH_DEFAULT_ORG / GH_DEFAULT_BRANCH in ~/.bashrc.
+
+An existing symlink that points at another script is reported and left
+alone. One whose target no longer exists is repointed here -- which is how
+re-running setup repairs a checkout that was moved.
 
 A store left at ~/.repositories.json by an older git-utils is moved to
 ~/.config/git-utils/repositories.json, backups included. A store at both
@@ -4232,6 +5175,12 @@ setup reloads the unit; the certificate's fingerprint is printed every
 time, for the caller that pins it. Set HTTP_SERVICE=no and re-run to
 remove the unit; the data folder is kept. Hosts without systemd get a
 warning and no service.
+
+HTTP_TOKEN_READONLY in the same file is a second token that may only read
+(status, folders, logs, resolve); update and redeploy answer it with 403.
+It is empty by default and never generated: set it to the output of
+'openssl rand -hex 32' and re-run setup. An .env written before the
+variable existed simply has no such line -- add it.
 
 Already-open shells must run 'source ~/.bashrc' to see the changes.
 EOF
@@ -4394,6 +5343,11 @@ space but a path can, so split on the FIRST space:
 
   git-utils repo folders --all | while read -r id path; do ...; done
 
+The json, text and yaml forms also carry 'index': the location's zero-based
+position among its own repo's locations (it restarts for each repo under
+--all). Locations are kept sorted by path, so an index is a position, not an
+identity -- a clone, a move or validate --fix can shift it.
+
 A repo with no locations prints nothing and exits 0.
 EOF
 }
@@ -4479,7 +5433,9 @@ main() {
                 update) shift; cmd_folder_update "$@" ;;
                 repo|repository) shift; cmd_folder_repo "$@" ;;
                 status) shift; cmd_folder_status "$@" ;;
+                log|logs) shift; cmd_folder_log "$@" ;;
                 adopt) shift; cmd_folder_adopt "$@" ;;
+                move) shift; cmd_folder_move "$@" ;;
                 validate) shift; cmd_folder_validate "$@" ;;
                 *)
                     help_main

@@ -9,6 +9,8 @@ set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="${SCRIPT:-$REPO/system-setup}"
 BASHRC="$HOME/.bashrc"
+# Where DOCKER_HOME lives since git-utils fix 50-06; it was a ~/.bashrc block.
+DHFILE=/etc/profile.d/docker-home.sh
 WS="$HOME/docker"
 DAEMON=/etc/docker/daemon.json
 PASS=0; FAIL=0
@@ -38,19 +40,26 @@ run_alt() {
 
 assert()     { if eval "$2"; then ok; else bad "$1: assertion failed: $2"; fi; }
 block_count(){ grep -cF "$1" "$BASHRC" 2>/dev/null || true; }
+home_line()  { grep -c "^export DOCKER_HOME='$1'\$" "$DHFILE" 2>/dev/null || true; }
+# A NEW login shell, whatever this process inherited: /etc/profile.d is read
+# by login shells only, and an exported variable would otherwise leak in.
+login_i()    { env -u DOCKER_HOME bash -lic "$1" 2>/dev/null; }
 
 echo "### reset to a known state (this suite must be re-runnable)"
 # Test 31 appends an id-less block unconditionally, so a second run would
 # otherwise start with two of them and fail its own count assertion.
 sed -i '/# >>> system-setup/,/# <<< system-setup/d' "$BASHRC"
+# And nothing configured, so the bare run below means the default: a bare run
+# KEEPS a configured home, wherever an earlier suite left it.
+sudo rm -f "$DHFILE"
 echo "installing/converging docker..."
 bash "$SCRIPT" docker >/dev/null 2>&1 || { echo "FATAL: install failed"; exit 1; }
 
 echo
 echo "=== 32: second run is idempotent ==="
 run 32 0 "already configured" docker
-if [ "$(block_count '>>> system-setup docker >>>')" = 1 ]; then ok; else bad "C1: no DOCKER_HOME block"; fi
-if grep -qF "export DOCKER_HOME=\"$WS\"" "$BASHRC"; then ok; else bad "C1b: DOCKER_HOME not exported as $WS"; fi
+if [ "$(block_count '>>> system-setup docker >>>')" = 0 ]; then ok; else bad "C1: a DOCKER_HOME block is back in .bashrc"; fi
+if [ "$(home_line "$WS")" = 1 ]; then ok; else bad "C1b: DOCKER_HOME not exported as $WS in $DHFILE"; fi
 
 echo
 echo "=== 33: a writable pre-existing workspace keeps its ownership and mode ==="
@@ -141,7 +150,7 @@ echo "=== C2-C6: DOCKER_HOME and the guarded shortcuts ==="
 # C2 is about the SECOND run being idempotent, not the first.
 run C2pre 0 "Docker installed" docker
 run C2 0 "already configured" docker
-assert C2b "[ \"$(block_count '>>> system-setup docker >>>')\" = 1 ]"
+assert C2b "[ \"$(home_line "$WS")\" = 1 ]"
 
 echo "--- C6: command-shortcuts must NOT set DOCKER_HOME itself ---"
 if grep -qE '^[[:space:]]*(export[[:space:]]+)?DOCKER_HOME=' "$REPO/command-shortcuts"; then
@@ -153,28 +162,31 @@ if grep -q 'DOCKER_HOME:-' "$REPO/command-shortcuts"; then ok; else bad "C6b: do
 
 echo "--- C4: with DOCKER_HOME set, the shortcuts activate ---"
 bash "$SCRIPT" setup >/dev/null 2>&1
-C4OUT="$(bash -ic 'echo "DH=$DOCKER_HOME"; type dcu 2>/dev/null | head -1' 2>/dev/null)"
+# shellcheck disable=SC2016  # expanded by the login shell, not here
+C4OUT="$(login_i 'echo "DH=$DOCKER_HOME"; type dcu 2>/dev/null | head -1')"
 if grep -q "DH=$WS" <<< "$C4OUT"; then ok; else bad "C4: DOCKER_HOME not exported :: $C4OUT"; fi
 if grep -q 'dcu is aliased' <<< "$C4OUT"; then ok; else bad "C4b: dcu alias missing :: $C4OUT"; fi
 
 echo "--- C5: WITHOUT DOCKER_HOME, shortcuts load but docker aliases stay absent ---"
 # This is the state after `setup` but before `docker` has ever run. The
 # shortcuts file is sourced; its docker section must simply not activate.
-sed -i '/# >>> system-setup docker/,/# <<< system-setup docker/d' "$BASHRC"
-C5OUT="$(bash -ic 'echo "DH=[$DOCKER_HOME]"; type dcu 2>/dev/null | head -1' 2>/dev/null)"
+sudo rm -f "$DHFILE"
+# shellcheck disable=SC2016  # expanded by the login shell, not here
+C5OUT="$(login_i 'echo "DH=[$DOCKER_HOME]"; type dcu 2>/dev/null | head -1')"
 if grep -q 'DH=\[\]' <<< "$C5OUT"; then ok; else bad "C5: DOCKER_HOME unexpectedly set :: $C5OUT"; fi
 if grep -q 'dcu is aliased' <<< "$C5OUT"; then bad "C5b: docker aliases active without DOCKER_HOME"; else ok; fi
-C5ERR="$(bash -ic true 2>&1 | grep -vE '^$|cannot set terminal process group|no job control in this shell')"
+C5ERR="$(env -u DOCKER_HOME bash -lic true 2>&1 | grep -vE '^$|cannot set terminal process group|no job control in this shell')"
 if [ -z "$C5ERR" ]; then ok; else bad "C5c: shell errors without DOCKER_HOME :: $C5ERR"; fi
 # put it back
 run C5d 0 "" docker
 
 echo "--- C3: uninstall removes DOCKER_HOME but keeps the shortcuts ---"
 run C3 0 "DOCKER_HOME removed" docker -u
-assert C3b "[ \"$(block_count '>>> system-setup docker >>>')\" = 0 ]"
+assert C3b "[ ! -e '$DHFILE' ]"
+assert C3b2 "[ \"$(block_count '>>> system-setup docker >>>')\" = 0 ]"
 assert C3c "[ \"$(block_count '>>> system-setup shortcuts >>>')\" = 1 ]"
 assert C3d "test -d '$WS'"
-C3OUT="$(bash -ic 'type dcu 2>/dev/null | head -1' 2>/dev/null)"
+C3OUT="$(login_i 'type dcu 2>/dev/null | head -1')"
 if grep -q 'dcu is aliased' <<< "$C3OUT"; then bad "C3e: docker aliases survived uninstall"; else ok; fi
 run C3f 0 "Docker installed" docker
 
