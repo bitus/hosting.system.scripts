@@ -64,6 +64,11 @@ WATCH_QUIET = 5.0
 # restarts it, while a deliberate `systemctl stop` is not fought.
 EXIT_RESTART = 3
 
+# What a route asks for, and what a token carries. A scope belongs to the
+# ROUTE, not to the method: `resolve` is a POST that only reads. None in the
+# route table means the route is public.
+SCOPE_READ, SCOPE_WRITE = "read", "write"
+
 # The record fields never sent over the wire: they are paths, and the CD
 # service has no use for the host's filesystem layout.
 STRIPPED_FIELDS = ("private_key", "public_key")
@@ -90,6 +95,20 @@ class Config:
         if len(token) < 32:
             raise ConfigError("HTTP_TOKEN must be at least 32 characters")
         self.token = token.encode()
+        # The second token may only read. None, never b"", when it is not
+        # configured: an empty secret would be matched by an empty bearer,
+        # and with None there is no second token to match at all.
+        token_ro = env.get("HTTP_TOKEN_READONLY") or ""
+        if token_ro == "":
+            self.token_ro = None
+        else:
+            if len(token_ro) < 32:
+                raise ConfigError("HTTP_TOKEN_READONLY must be at least 32 characters, or empty")
+            # Two names for one secret would make the scope meaningless --
+            # and granted() answers "write" when both match.
+            if hmac.compare_digest(token_ro.encode(), self.token):
+                raise ConfigError("HTTP_TOKEN_READONLY must differ from HTTP_TOKEN")
+            self.token_ro = token_ro.encode()
         self.timeout = self._int(env, "HTTP_TIMEOUT", 180, 1)
         self.timeout_update = self._int(env, "HTTP_TIMEOUT_UPDATE", self.timeout, 1)
         self.timeout_redeploy = self._int(env, "HTTP_TIMEOUT_REDEPLOY", self.timeout, 1)
@@ -313,12 +332,22 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(status, outcome.document is not None, outcome.exit_code,
                             result=result, error=outcome.error or None)
 
-    def authorized(self):
+    def granted(self):
+        """The scope the presented token carries, or None.
+
+        Both comparisons are made before either result is used, so how long
+        the answer takes says nothing about which token came close.
+        """
         header = self.headers.get("Authorization") or ""
         if not header.startswith("Bearer "):
-            return False
+            return None
         given = header[len("Bearer "):].strip().encode()
-        return hmac.compare_digest(given, self.state.cfg.token)
+        cfg = self.state.cfg
+        full = hmac.compare_digest(given, cfg.token)
+        ro = cfg.token_ro is not None and hmac.compare_digest(given, cfg.token_ro)
+        if full:
+            return SCOPE_WRITE
+        return SCOPE_READ if ro else None
 
     def read_body(self):
         """The request body as a JSON object; {} when there is none."""
@@ -346,19 +375,28 @@ class Handler(BaseHTTPRequestHandler):
         started = time.monotonic()
         path = self.path.split("?", 1)[0]
         status = None
+        used = None
         matched_other_method = False
         self.state.inflight_inc()
         try:
-            for route_method, pattern, needs_auth, fn in self.ROUTES:
+            for route_method, pattern, scope, fn in self.ROUTES:
                 m = pattern.match(path)
                 if not m:
                     continue
                 if route_method != method:
                     matched_other_method = True
                     continue
-                if needs_auth and not self.authorized():
-                    status = self.fail(401, "unauthorized")
-                    break
+                if scope is not None:
+                    used = self.granted()
+                    # 401 gives no hint about which token was wrong. 403
+                    # does say why: the caller has already proved it holds a
+                    # valid credential, and "read-only" is no secret to it.
+                    if used is None:
+                        status = self.fail(401, "unauthorized")
+                        break
+                    if scope == SCOPE_WRITE and used != SCOPE_WRITE:
+                        status = self.fail(403, "read-only token")
+                        break
                 # A restart is pending: nothing new is started, but reads
                 # continue -- the CD service may be polling for precisely
                 # the result the drain is waiting on.
@@ -382,7 +420,10 @@ class Handler(BaseHTTPRequestHandler):
             status = self.fail(500, "internal error")
         finally:
             self.state.inflight_dec()
-        log.info("%s %s -> %d in %.1fs", method, path, status, time.monotonic() - started)
+        # The scope that was used -- never the token. "-" is a public route,
+        # or a request that presented nothing valid.
+        log.info("%s %s -> %d in %.1fs scope=%s", method, path, status,
+                 time.monotonic() - started, used or "-")
         if method == "POST":
             self.close_connection = True
 
@@ -571,12 +612,12 @@ def _strip_paths(doc):
 
 
 Handler.ROUTES = [
-    ("GET",  re.compile(r"^/health$"),                        False, Handler.r_health),
-    ("GET",  re.compile(r"^/repositories$"),                  True,  Handler.r_list),
-    ("POST", re.compile(r"^/repositories/resolve$"),          True,  Handler.r_resolve),
-    ("GET",  re.compile(r"^/repositories/(?P<key>[^/]+)$"),   True,  Handler.r_status),
-    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/update$"),   True, r_update),
-    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/redeploy$"), True, r_redeploy),
+    ("GET",  re.compile(r"^/health$"),                        None,        Handler.r_health),
+    ("GET",  re.compile(r"^/repositories$"),                  SCOPE_READ,  Handler.r_list),
+    ("POST", re.compile(r"^/repositories/resolve$"),          SCOPE_READ,  Handler.r_resolve),
+    ("GET",  re.compile(r"^/repositories/(?P<key>[^/]+)$"),   SCOPE_READ,  Handler.r_status),
+    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/update$"),   SCOPE_WRITE, r_update),
+    ("POST", re.compile(r"^/repositories/(?P<key>[^/]+)/redeploy$"), SCOPE_WRITE, r_redeploy),
 ]
 
 
