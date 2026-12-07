@@ -3443,11 +3443,22 @@ json_validate() {
     fi
 
     if json_has_node network; then
-        json_fields network name hostname ip address netmask mask gateway dns ipv6 restart
+        json_fields network name hostname ip address netmask mask gateway dns ipv6 restart hosts
         json_expect network gateway string
         json_expect network dns array
         json_expect network ipv6 boolean
         json_expect network restart boolean
+        json_expect network hosts string
+
+        # A mode, not an address: `hosts: 127.0.1.1` is refused rather than
+        # guessed at. Checked only when it IS a string, so `hosts: true` gets
+        # the one type error from json_expect and not a second message too.
+        if [ "$(json_type_of network hosts)" = string ]; then
+            case "$(jf '.network.hosts')" in
+                ip|loopback) ;;
+                *) file_err "invalid network.hosts: '$(jf '.network.hosts')' (expected ip or loopback)" ;;
+            esac
+        fi
 
         json_alias_check network name hostname
         json_alias_check network ip address
@@ -3549,6 +3560,8 @@ file_args_network() {
     # false means "turn this off"; true means "leave it alone", not "turn on".
     [ "$(jf '.network.ipv6')" = "false" ] && FILE_ARGS+=(--no-ipv6)
     [ "$(jf '.network.restart')" = "false" ] && FILE_ARGS+=(--no-restart)
+    # `ip` is the default and maps to nothing; only `loopback` is a switch.
+    [ "$(jf '.network.hosts // empty')" = "loopback" ] && FILE_ARGS+=(--hosts-loopback)
     return 0
 }
 

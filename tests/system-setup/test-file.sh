@@ -107,6 +107,42 @@ run a1 0 "would run: system-setup ip 10.9.9.9/24 --hostname a.b.local" \
     file --dry-run "$(j aliases '{"network":{"hostname":"a.b.local","address":"10.9.9.9/24","mask":"255.255.255.0","restart":false}}')"
 
 echo
+echo "=== network.hosts maps onto --hosts-loopback (fix 2026-12-07) ==="
+# All --dry-run: the plan line shows the argv `ip` would get, and nothing runs.
+# HO1 is YAML on purpose - the operator asked for the switch to be expressible
+# in a YAML document specifically, and YAML is converted through yq first.
+HO_YAML='network:
+  name: syslog.pnx.pnap.local
+  ip: 10.9.9.9/24
+  restart: false'
+run HO1 0 "would run: system-setup ip 10.9.9.9/24 .*--hosts-loopback" \
+    file --dry-run "$(y ho1 "$HO_YAML
+  hosts: loopback")"
+run HO2 0 "would run: system-setup ip 10.9.9.9/24 .*--hosts-loopback" \
+    file --dry-run "$(j ho2 '{"network":{"name":"syslog.pnx.pnap.local","ip":"10.9.9.9/24","restart":false,"hosts":"loopback"}}')"
+nomatch HO3 "--hosts-loopback" file --dry-run "$(y ho3 "$HO_YAML
+  hosts: ip")"
+run HO3b 0 "would run: system-setup ip 10.9.9.9/24" file --dry-run "$(y ho3b "$HO_YAML
+  hosts: ip")"
+nomatch HO4 "--hosts-loopback" file --dry-run "$(y ho4 "$HO_YAML")"
+run HO5 2 "invalid network.hosts: 'nope' \(expected ip or loopback\)" \
+    file --dry-run "$(y ho5 "$HO_YAML
+  hosts: nope")"
+run HO6 2 "network.hosts must be string, got boolean" \
+    file --dry-run "$(y ho6 "$HO_YAML
+  hosts: true")"
+# exactly one message for a wrong type - not the type error AND a value error
+nomatch HO6b "invalid network.hosts" file --dry-run "$(y ho6b "$HO_YAML
+  hosts: true")"
+# a mode, not an address
+run HO7 2 "invalid network.hosts: '127.0.1.1'" \
+    file --dry-run "$(y ho7 "$HO_YAML
+  hosts: 127.0.1.1")"
+run HO8 2 "invalid network.hosts: 'IP'" \
+    file --dry-run "$(y ho8 "$HO_YAML
+  hosts: IP")"
+
+echo
 echo "=== enabled:false maps to --uninstall ==="
 run e1 0 "would run: system-setup docker --uninstall" file --dry-run "$(j dis_docker '{"docker":{"enabled":false}}')"
 run e2 0 "would run: system-setup ntp --uninstall"    file --dry-run "$(j dis_ntp '{"ntp":{"enabled":false}}')"
