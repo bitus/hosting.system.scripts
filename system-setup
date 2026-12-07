@@ -681,12 +681,171 @@ $(block_marker_close "$IFACE")
 EOF
 }
 
+# ip_hosts_block <address> -- the managed /etc/hosts block, mapping both of
+# this host's names to <address>.
+#
+# Byte-for-byte the shape every earlier release wrote - address, FQDN, short
+# name, tab-separated - so a block already on a host compares equal when the
+# address matches. A spurious mismatch is not cosmetic: the idempotency check
+# would see it on every run and rewrite, and before the hosts-only path existed
+# that meant restarting networking.
 ip_hosts_block() {
-    cat <<EOF
-$(block_marker_open)
-127.0.1.1	$IP_FQDN	$IP_SHORT
-$(block_marker_close)
-EOF
+    printf '%s\n%s\t%s\t%s\n%s\n' \
+        "$(block_marker_open)" "$1" "$IP_FQDN" "$IP_SHORT" "$(block_marker_close)"
+}
+
+# ip_hosts_address -- what the managed block maps this host's names to: the
+# interface address, or 127.0.1.1 under --hosts-loopback.
+#
+# The interface address is the default because Debian documents 127.0.1.1 as a
+# workaround for hosts WITHOUT a permanent address, and every host `ip`
+# configures has one. Services that resolve their own name to find the address
+# they live on - syslog, Kerberos, Java applications, brokers - otherwise get
+# loopback. Reverses the v1 choice; see fix 2026-12-07.
+ip_hosts_address() {
+    if [ "${IP_HOSTS_LOOPBACK:-0}" -eq 1 ]; then
+        printf '127.0.1.1'
+    else
+        printf '%s' "$IP_ADDR"
+    fi
+}
+
+# ip_hosts_configured <file> -- true when <file> already says what ip_write_hosts
+# would make it say.
+#
+# With a hand-written line: our block absent and no 127.0.1.1 line anywhere -
+# with the block gone, any 127.0.1.1 line is a second mapping for the host.
+# Otherwise: our block equals the expected block for the mode.
+ip_hosts_configured() {
+    local file="$1"
+    if [ -n "$(ip_hosts_handwritten "$file")" ]; then
+        [ -z "$(block_extract "$file" "")" ] || return 1
+        if awk '$1 == "127.0.1.1" { f = 1 } END { exit(f ? 0 : 1) }' "$file"; then
+            return 1
+        fi
+        return 0
+    fi
+    [ "$(block_extract "$file" "")" = "$(ip_hosts_block "$(ip_hosts_address)")" ]
+}
+
+# ip_write_hosts <file> -- the only writer of /etc/hosts, for both the full
+# path and the hosts-only path.
+#
+# A hand-written line naming this host wins over the managed block, the default
+# and --hosts-loopback alike: the block is deleted, stray 127.0.1.1 lines go,
+# nothing is written for the host, and the operator's lines are never modified.
+# Otherwise the block is written for the mode.
+ip_write_hosts() {
+    local file="$1" hand line fqdn_addrs old_addr new_addr
+    local -a addrs=()
+
+    hand="$(ip_hosts_handwritten "$file")"
+    if [ -n "$hand" ]; then
+        # Our block goes first, so the strip that follows sees every remaining
+        # 127.0.1.1 line as outside a block - which they now all are.
+        block_delete "$file" ""
+        ip_strip_hosts_lines "$file"
+        while IFS= read -r line; do
+            info "$file: keeping the hand-written line: $(awk '{ $1 = $1; print }' <<< "$line")"
+        done <<< "$hand"
+
+        # Warn - never refuse - when no hand-written line maps the FQDN to the
+        # address being configured. One rule covers a stale address after a
+        # re-IP, a line giving only the short name, and an IPv6-only line; on
+        # a multi-homed host it is expected. The lines are left as written.
+        fqdn_addrs="$(awk -v fqdn="$IP_FQDN" '
+            BEGIN { fqdn = tolower(fqdn) }
+            {
+                for (i = 2; i <= NF; i++) {
+                    if ($i ~ /^#/) break
+                    if (tolower($i) == fqdn) { print $1; break }
+                }
+            }
+        ' <<< "$hand")"
+        if ! grep -qxF -- "$IP_ADDR" <<< "$fqdn_addrs"; then
+            if [ -n "$fqdn_addrs" ]; then
+                mapfile -t addrs <<< "$fqdn_addrs"
+                warn "$file maps $IP_FQDN to $(join_sp "${addrs[@]}"), not $IP_ADDR; left as written"
+            else
+                warn "$file names $IP_SHORT but not $IP_FQDN, so $IP_FQDN does not resolve from it; left as written"
+            fi
+        fi
+        if [ "${IP_HOSTS_LOOPBACK:-0}" -eq 1 ]; then
+            info "--hosts-loopback has no effect: a hand-written line in $file already maps this host"
+        fi
+        return 0
+    fi
+
+    old_addr="$(block_extract "$file" "" | awk 'NR == 2 { print $1 }')"
+    new_addr="$(ip_hosts_address)"
+    ip_strip_hosts_lines "$file"
+    block_upsert "$file" "" "$(ip_hosts_block "$new_addr")"
+
+    # Once per host: the run that moves an earlier release's 127.0.1.1 block to
+    # the interface address. The next run finds the block matching and says
+    # nothing.
+    if [ "$old_addr" = "127.0.1.1" ] && [ "$new_addr" != "127.0.1.1" ]; then
+        info "$file: $IP_FQDN now maps to $new_addr instead of 127.0.1.1"
+        info "  (--hosts-loopback, or hosts: loopback, keeps the old mapping)"
+    fi
+    return 0
+}
+
+# ip_hosts_plan_line <file> -- what the plan's `hosts:` line says: which of the
+# three outcomes this run will produce, before anything is written.
+ip_hosts_plan_line() {
+    local file="$1" hand="" first n
+    if [ -r "$file" ]; then hand="$(ip_hosts_handwritten "$file")"; fi
+    if [ -n "$hand" ]; then
+        first="$(head -1 <<< "$hand" | awk '{ $1 = $1; print }')"
+        n="$(grep -c . <<< "$hand")"
+        if [ "$n" -gt 1 ]; then
+            printf 'keeping the hand-written line: %s (and %s more)' "$first" "$((n - 1))"
+        else
+            printf 'keeping the hand-written line: %s' "$first"
+        fi
+        return 0
+    fi
+    if [ "${IP_HOSTS_LOOPBACK:-0}" -eq 1 ]; then
+        printf '%s %s %s (--hosts-loopback)' "$(ip_hosts_address)" "$IP_FQDN" "$IP_SHORT"
+    else
+        printf '%s %s %s' "$(ip_hosts_address)" "$IP_FQDN" "$IP_SHORT"
+    fi
+}
+
+# ip_hosts_handwritten <file> -- every line OUTSIDE the managed block that names
+# this host ($IP_FQDN or $IP_SHORT, case-insensitively) on a non-loopback
+# address, one per line, in file order. Empty when there is none.
+#
+# By NAME, never by address. The conflict is two lines claiming one name, so
+# that is what is looked for. An address match goes wrong three ways: it misses
+# a line left behind by a re-IP, which still carries the old address; it would
+# suppress the host's own entry for a line that merely shares its address under
+# another name; and it never sees a multi-homed host's line, which points at a
+# service address `ip` does not configure at all.
+#
+# Loopback is excluded so the installer's `127.0.1.1 <host>` line - removed by
+# ip_strip_hosts_lines like any stray 127.0.1.1 - is never taken for an
+# operator's. Names stop at the first field starting with `#`: a host named
+# only in a trailing comment is not mapped by that line.
+ip_hosts_handwritten() {
+    awk -v open="$(block_marker_open)" -v close_marker="$(block_marker_close)" \
+        -v fqdn="$IP_FQDN" -v short="$IP_SHORT" '
+        BEGIN { fqdn = tolower(fqdn); short = tolower(short) }
+        $0 == open           { inb = 1; next }
+        $0 == close_marker   { inb = 0; next }
+        inb                  { next }
+        NF == 0              { next }
+        $1 ~ /^#/            { next }
+        $1 ~ /^127\./ || $1 == "::1" { next }
+        {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^#/) break
+                n = tolower($i)
+                if (n == fqdn || n == short) { print; break }
+            }
+        }
+    ' "$1"
 }
 
 ip_resolv_block() {
@@ -731,8 +890,8 @@ ip_conflicting_stanza() {
 # naming several interfaces is rewritten without ours rather than deleted -
 # deleting `auto lo ens192` wholesale would take the loopback with it.
 ip_strip_iface_stanzas() {
-    local tmp
-    tmp="$(mktemp "${INTERFACES_FILE}.XXXXXX")"
+    local file="$1" tmp
+    tmp="$(mktemp "${file}.XXXXXX")"
     CLEANUP_TMPFILES+=("$tmp")
     awk -v ifc="$IFACE" \
         -v open="$(block_marker_open "$IFACE")" \
@@ -758,14 +917,28 @@ ip_strip_iface_stanzas() {
             }
             print
         }
-    ' "$INTERFACES_FILE" > "$tmp"
-    cat "$tmp" > "$INTERFACES_FILE"
+    ' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+    return 0
 }
+
+# The three ip_strip_* helpers take the file they edit as their argument -
+# the callers pass the real path, the tests a scratch copy - and remove their
+# own temp file the moment its content is copied back.
+#
+# That removal is the fix, not tidiness. Their only other cleanup is the
+# process-wide EXIT trap, and cmd_file runs every task inside $( ), where bash
+# drops the trap: every `system-setup file` run that wrote the network left
+# <file>.XXXXXX behind in /etc, one per helper. The same leak was closed for
+# /etc/fstab on 2026-08-30; these three were missed because the sweep that
+# found it looked for fstab.* only. CLEANUP_TMPFILES still registers the file,
+# as the net for a die() between mktemp and rm.
 
 # Drop 127.0.1.1 lines outside our block, and guarantee a localhost entry.
 ip_strip_hosts_lines() {
-    local tmp
-    tmp="$(mktemp "${HOSTS_FILE}.XXXXXX")"
+    local file="$1" tmp
+    tmp="$(mktemp "${file}.XXXXXX")"
     CLEANUP_TMPFILES+=("$tmp")
     awk -v open="$(block_marker_open)" -v close_marker="$(block_marker_close)" '
         $0 == open  { inb = 1; print; next }
@@ -773,17 +946,18 @@ ip_strip_hosts_lines() {
         inb         { print; next }
         $1 == "127.0.1.1" { next }
         { print }
-    ' "$HOSTS_FILE" > "$tmp"
-    cat "$tmp" > "$HOSTS_FILE"
-    if ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+localhost' "$HOSTS_FILE"; then
-        sed -i '1i 127.0.0.1\tlocalhost' "$HOSTS_FILE"
+    ' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+    if ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+localhost' "$file"; then
+        sed -i '1i 127.0.0.1\tlocalhost' "$file"
     fi
     return 0
 }
 
 ip_strip_resolv_lines() {
-    local tmp
-    tmp="$(mktemp "${RESOLV_FILE}.XXXXXX")"
+    local file="$1" tmp
+    tmp="$(mktemp "${file}.XXXXXX")"
     CLEANUP_TMPFILES+=("$tmp")
     awk -v open="$(block_marker_open)" -v close_marker="$(block_marker_close)" '
         $0 == open  { inb = 1; print; next }
@@ -791,8 +965,9 @@ ip_strip_resolv_lines() {
         inb         { print; next }
         ($1 == "nameserver" || $1 == "search" || $1 == "domain") { next }
         { print }
-    ' "$RESOLV_FILE" > "$tmp"
-    cat "$tmp" > "$RESOLV_FILE"
+    ' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
     return 0
 }
 
@@ -828,7 +1003,7 @@ ip_write_resolv_head() {
 
 ip_write_resolv() {
     debug "rewriting $RESOLV_FILE"
-    ip_strip_resolv_lines
+    ip_strip_resolv_lines "$RESOLV_FILE"
     block_upsert "$RESOLV_FILE" "" "$(ip_resolv_block)"
     ip_write_resolv_head
     return 0
@@ -863,10 +1038,13 @@ ip_stop_dhcp_client() {
     return 0
 }
 
-ip_already_configured() {
+# "Already configured" is two questions, because /etc/hosts needs nothing
+# restarted and everything else does. ip_network_configured is the old check
+# minus /etc/hosts; ip_hosts_configured is /etc/hosts alone. cmd_ip rewrites
+# /etc/hosts by itself when only the second fails.
+ip_network_configured() {
     [ "$(block_extract "$INTERFACES_FILE" "$IFACE")" = "$(ip_interfaces_block)" ] || return 1
     if ip_conflicting_stanza; then return 1; fi
-    [ "$(block_extract "$HOSTS_FILE" "")" = "$(ip_hosts_block)" ] || return 1
     [ "$(block_extract "$RESOLV_FILE" "")" = "$(ip_resolv_block)" ] || return 1
     if ip_resolv_is_managed; then
         [ "$(block_extract "$RESOLV_HEAD" "")" = "$(ip_resolv_block)" ] || return 1
@@ -886,6 +1064,7 @@ ip_resolve() {
     local -a opt_dns=()
     IP_NO_IPV6=0
     IP_NO_RESTART=0
+    IP_HOSTS_LOOPBACK=0
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -908,6 +1087,10 @@ ip_resolve() {
             --dns=*) opt_dns+=("${1#*=}"); shift ;;
             --no-ipv6) IP_NO_IPV6=1; shift ;;
             --no-restart) IP_NO_RESTART=1; shift ;;
+            --hosts-loopback) IP_HOSTS_LOOPBACK=1; shift ;;
+            # Matched before -*) so the operator is told what is wrong rather
+            # than that a flag they can see in the help does not exist.
+            --hosts-loopback=*) die "$E_ARGS" "--hosts-loopback takes no value" ;;
             --) shift
                 while [ $# -gt 0 ]; do
                     [ -z "$pos" ] || die "$E_ARGS" "unexpected argument: $1"
@@ -991,7 +1174,7 @@ ip_resolve() {
 
     debug "resolved: addr=$IP_ADDR bits=$IP_BITS mask=$IP_MASK gw=$IP_GW"
     debug "resolved: fqdn=$IP_FQDN short=$IP_SHORT domain=$IP_DOMAIN"
-    debug "resolved: dns=$(join_sp "${IP_DNS[@]}") no_ipv6=$IP_NO_IPV6 no_restart=$IP_NO_RESTART"
+    debug "resolved: dns=$(join_sp "${IP_DNS[@]}") no_ipv6=$IP_NO_IPV6 no_restart=$IP_NO_RESTART hosts_loopback=$IP_HOSTS_LOOPBACK"
     return 0
 }
 
@@ -1002,6 +1185,7 @@ ip_print_plan() {
     info "  dns:       $(join_sp "${IP_DNS[@]}")"
     info "  domain:    $IP_DOMAIN"
     info "  hostname:  $IP_FQDN"
+    info "  hosts:     $(ip_hosts_plan_line "$HOSTS_FILE")"
     return 0
 }
 
@@ -1016,8 +1200,23 @@ cmd_ip() {
 
     ip_print_plan
 
-    if ip_already_configured; then
-        info "network already configured"
+    if ip_network_configured; then
+        if ip_hosts_configured "$HOSTS_FILE"; then
+            info "network already configured"
+            exit "$E_OK"
+        fi
+        # Only /etc/hosts differs. It is read on every lookup - no daemon to
+        # reload, nothing to restart - so it is rewritten on its own, and this
+        # exits BEFORE the restart / --no-restart branch below.
+        #
+        # This path is what makes the interface-address default safe to ship:
+        # every host provisioned earlier carries a 127.0.1.1 block, and without
+        # it the first run of this version would restart networking on all of
+        # them. Exiting early, with its own message, is also what lets the
+        # end-to-end tests tell this path from the full one by output alone.
+        backup_once "$HOSTS_FILE"
+        ip_write_hosts "$HOSTS_FILE"
+        info "network already configured; $HOSTS_FILE updated, no restart needed"
         exit "$E_OK"
     fi
 
@@ -1026,12 +1225,11 @@ cmd_ip() {
     backup_once "$RESOLV_FILE"
 
     debug "rewriting $INTERFACES_FILE"
-    ip_strip_iface_stanzas
+    ip_strip_iface_stanzas "$INTERFACES_FILE"
     block_upsert "$INTERFACES_FILE" "$IFACE" "$(ip_interfaces_block)"
 
     debug "rewriting $HOSTS_FILE"
-    ip_strip_hosts_lines
-    block_upsert "$HOSTS_FILE" "" "$(ip_hosts_block)"
+    ip_write_hosts "$HOSTS_FILE"
 
     debug "setting static hostname to $IP_FQDN"
     hostnamectl set-hostname "$IP_FQDN" --static || die "$E_IO" "failed to set the static hostname"
@@ -3245,11 +3443,22 @@ json_validate() {
     fi
 
     if json_has_node network; then
-        json_fields network name hostname ip address netmask mask gateway dns ipv6 restart
+        json_fields network name hostname ip address netmask mask gateway dns ipv6 restart hosts
         json_expect network gateway string
         json_expect network dns array
         json_expect network ipv6 boolean
         json_expect network restart boolean
+        json_expect network hosts string
+
+        # A mode, not an address: `hosts: 127.0.1.1` is refused rather than
+        # guessed at. Checked only when it IS a string, so `hosts: true` gets
+        # the one type error from json_expect and not a second message too.
+        if [ "$(json_type_of network hosts)" = string ]; then
+            case "$(jf '.network.hosts')" in
+                ip|loopback) ;;
+                *) file_err "invalid network.hosts: '$(jf '.network.hosts')' (expected ip or loopback)" ;;
+            esac
+        fi
 
         json_alias_check network name hostname
         json_alias_check network ip address
@@ -3351,6 +3560,8 @@ file_args_network() {
     # false means "turn this off"; true means "leave it alone", not "turn on".
     [ "$(jf '.network.ipv6')" = "false" ] && FILE_ARGS+=(--no-ipv6)
     [ "$(jf '.network.restart')" = "false" ] && FILE_ARGS+=(--no-restart)
+    # `ip` is the default and maps to nothing; only `loopback` is a switch.
+    [ "$(jf '.network.hosts // empty')" = "loopback" ] && FILE_ARGS+=(--hosts-loopback)
     return 0
 }
 
@@ -3627,7 +3838,7 @@ help_main() {
 system-setup - basic configuration for freshly deployed Debian 12 VMs
 
 Usage:
-  system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart]
+  system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart] [--hosts-loopback]
   system-setup hdd <init|add|expand|remove|list> [...]
   system-setup docker [-n <cidr> [-s <bits>]] [--home <path>] | -u
   system-setup ntp [-s <server>]... | -u
@@ -3649,7 +3860,7 @@ EOF
 
 help_ip() {
     cat << 'EOF'
-system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart]
+system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart] [--hosts-loopback]
 
 Alias: system-setup network
 
@@ -3662,9 +3873,16 @@ Configures the static address, gateway, DNS and hostname of ens192.
   -d, --dns <ip>         repeatable; default: the gateway
       --no-ipv6          disable IPv6 persistently via /etc/sysctl.d
       --no-restart       write the configuration but do not restart networking
+      --hosts-loopback   map the hostname to 127.0.1.1 in /etc/hosts, not to
+                         the interface address
 
 Restarting networking drops any SSH session on the old address. Use
 --no-restart to stage the change and apply it on the next reboot.
+
+/etc/hosts maps the FQDN and short name to the interface address. A line you
+wrote yourself that names this host, outside the system-setup block, is kept
+as it is and the block is removed; a run that changes only /etc/hosts does
+not restart networking.
 EOF
 }
 

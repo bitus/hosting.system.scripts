@@ -170,6 +170,14 @@ res h2 2 'hostname is required'            10.10.10.10/24
 res h3 2 'IP address is required'          -n web01.vms.domain.local
 res h4 2 'invalid netmask'                 10.10.10.10 -n web01.vms.domain.local -m 255.0.255.0
 res h5 2 'invalid netmask'                 10.10.10.10/31 -n web01.vms.domain.local
+
+echo "== /etc/hosts mapping (fix 2026-12-07) =="
+# The plan line reads this host's real /etc/hosts, which names no web01, so
+# only the two block forms can appear here; the hand-written form is covered
+# on scratch files in test-ip-helpers.sh.
+res hl1 0 'hosts: +10\.10\.10\.10 web01\.vms\.domain\.local web01$'        10.10.10.10/24 -n web01.vms.domain.local
+res hl2 0 'hosts: +127\.0\.1\.1 web01\.vms\.domain\.local web01 \(--hosts-loopback\)' 10.10.10.10/24 -n web01.vms.domain.local --hosts-loopback
+res hl3 2 'takes no value'                 10.10.10.10/24 -n web01.vms.domain.local --hosts-loopback=yes
 res h6 2 'invalid IP address'              10.10.10.999/24 -n web01.vms.domain.local
 
 echo "== docker / ntp / hdd argument validation =="

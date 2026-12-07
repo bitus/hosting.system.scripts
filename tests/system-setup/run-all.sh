@@ -22,7 +22,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$REPO/system-setup"
 export SCRIPT
 
-SUITES=(validation inspect hdd-list file setup ntp hdd hdd-add hdd-remove
+SUITES=(validation ip-helpers ip inspect hdd-list file setup ntp hdd hdd-add hdd-remove
         hdd-expand docker docker-workspace docker-home bootstrap exec-bit)
 
 FSTAB_BEFORE="$(sudo md5sum /etc/fstab | cut -d' ' -f1)"
@@ -80,11 +80,26 @@ else
     BAD+=("/etc/fstab was modified by the run")
 fi
 
-LEFT="$(sudo find /etc -maxdepth 1 -name 'fstab.*' ! -name 'fstab.bak' 2>/dev/null | wc -l)"
+# Every managed file's temp files are made next to it by mktemp, as
+# <file>.XXXXXX: a regular file, mode 0600, six random characters. The fstab
+# check stays as broad as it was - it also catches fstab.rollback.XXXXXX - but
+# the other three must match that exact shape, because /etc/hosts.allow,
+# /etc/hosts.deny, every .bak and /etc/resolv.conf.head live beside them
+# legitimately. hosts, interfaces and resolv.conf were added by the 2026-12-07
+# fix, which found one of each left over on the lab host: the 2026-08-30 sweep
+# had looked for fstab.* only.
+STRAYS="$(
+    sudo find /etc -maxdepth 1 -type f -name 'fstab.*' ! -name 'fstab.bak' 2>/dev/null
+    sudo find /etc /etc/network -maxdepth 1 -type f -perm 0600 \
+        \( -name 'hosts.??????' -o -name 'interfaces.??????' -o -name 'resolv.conf.??????' \) \
+        2>/dev/null
+)"
+LEFT="$(grep -c . <<< "$STRAYS" || true)"
 if [ "$LEFT" = 0 ]; then
-    echo "/etc         no stray fstab temp files"
+    echo "/etc         no stray temp files (fstab, hosts, interfaces, resolv.conf)"
 else
-    echo "/etc         $LEFT stray fstab temp file(s)"
+    echo "/etc         $LEFT stray temp file(s):"
+    while IFS= read -r f; do [ -z "$f" ] || echo "               $f"; done <<< "$STRAYS"
     BAD+=("$LEFT stray temp files in /etc")
 fi
 
