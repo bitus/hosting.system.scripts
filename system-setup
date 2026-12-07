@@ -681,12 +681,68 @@ $(block_marker_close "$IFACE")
 EOF
 }
 
+# ip_hosts_block <address> -- the managed /etc/hosts block, mapping both of
+# this host's names to <address>.
+#
+# Byte-for-byte the shape every earlier release wrote - address, FQDN, short
+# name, tab-separated - so a block already on a host compares equal when the
+# address matches. A spurious mismatch is not cosmetic: the idempotency check
+# would see it on every run and rewrite, and before the hosts-only path existed
+# that meant restarting networking.
 ip_hosts_block() {
-    cat <<EOF
-$(block_marker_open)
-127.0.1.1	$IP_FQDN	$IP_SHORT
-$(block_marker_close)
-EOF
+    printf '%s\n%s\t%s\t%s\n%s\n' \
+        "$(block_marker_open)" "$1" "$IP_FQDN" "$IP_SHORT" "$(block_marker_close)"
+}
+
+# ip_hosts_address -- what the managed block maps this host's names to: the
+# interface address, or 127.0.1.1 under --hosts-loopback.
+#
+# The interface address is the default because Debian documents 127.0.1.1 as a
+# workaround for hosts WITHOUT a permanent address, and every host `ip`
+# configures has one. Services that resolve their own name to find the address
+# they live on - syslog, Kerberos, Java applications, brokers - otherwise get
+# loopback. Reverses the v1 choice; see fix 2026-12-07.
+ip_hosts_address() {
+    if [ "${IP_HOSTS_LOOPBACK:-0}" -eq 1 ]; then
+        printf '127.0.1.1'
+    else
+        printf '%s' "$IP_ADDR"
+    fi
+}
+
+# ip_hosts_handwritten <file> -- every line OUTSIDE the managed block that names
+# this host ($IP_FQDN or $IP_SHORT, case-insensitively) on a non-loopback
+# address, one per line, in file order. Empty when there is none.
+#
+# By NAME, never by address. The conflict is two lines claiming one name, so
+# that is what is looked for. An address match goes wrong three ways: it misses
+# a line left behind by a re-IP, which still carries the old address; it would
+# suppress the host's own entry for a line that merely shares its address under
+# another name; and it never sees a multi-homed host's line, which points at a
+# service address `ip` does not configure at all.
+#
+# Loopback is excluded so the installer's `127.0.1.1 <host>` line - removed by
+# ip_strip_hosts_lines like any stray 127.0.1.1 - is never taken for an
+# operator's. Names stop at the first field starting with `#`: a host named
+# only in a trailing comment is not mapped by that line.
+ip_hosts_handwritten() {
+    awk -v open="$(block_marker_open)" -v close_marker="$(block_marker_close)" \
+        -v fqdn="$IP_FQDN" -v short="$IP_SHORT" '
+        BEGIN { fqdn = tolower(fqdn); short = tolower(short) }
+        $0 == open           { inb = 1; next }
+        $0 == close_marker   { inb = 0; next }
+        inb                  { next }
+        NF == 0              { next }
+        $1 ~ /^#/            { next }
+        $1 ~ /^127\./ || $1 == "::1" { next }
+        {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^#/) break
+                n = tolower($i)
+                if (n == fqdn || n == short) { print; break }
+            }
+        }
+    ' "$1"
 }
 
 ip_resolv_block() {
@@ -882,7 +938,7 @@ ip_stop_dhcp_client() {
 ip_already_configured() {
     [ "$(block_extract "$INTERFACES_FILE" "$IFACE")" = "$(ip_interfaces_block)" ] || return 1
     if ip_conflicting_stanza; then return 1; fi
-    [ "$(block_extract "$HOSTS_FILE" "")" = "$(ip_hosts_block)" ] || return 1
+    [ "$(block_extract "$HOSTS_FILE" "")" = "$(ip_hosts_block 127.0.1.1)" ] || return 1
     [ "$(block_extract "$RESOLV_FILE" "")" = "$(ip_resolv_block)" ] || return 1
     if ip_resolv_is_managed; then
         [ "$(block_extract "$RESOLV_HEAD" "")" = "$(ip_resolv_block)" ] || return 1
@@ -1047,7 +1103,7 @@ cmd_ip() {
 
     debug "rewriting $HOSTS_FILE"
     ip_strip_hosts_lines "$HOSTS_FILE"
-    block_upsert "$HOSTS_FILE" "" "$(ip_hosts_block)"
+    block_upsert "$HOSTS_FILE" "" "$(ip_hosts_block 127.0.1.1)"
 
     debug "setting static hostname to $IP_FQDN"
     hostnamectl set-hostname "$IP_FQDN" --static || die "$E_IO" "failed to set the static hostname"
