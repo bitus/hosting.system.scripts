@@ -731,8 +731,8 @@ ip_conflicting_stanza() {
 # naming several interfaces is rewritten without ours rather than deleted -
 # deleting `auto lo ens192` wholesale would take the loopback with it.
 ip_strip_iface_stanzas() {
-    local tmp
-    tmp="$(mktemp "${INTERFACES_FILE}.XXXXXX")"
+    local file="$1" tmp
+    tmp="$(mktemp "${file}.XXXXXX")"
     CLEANUP_TMPFILES+=("$tmp")
     awk -v ifc="$IFACE" \
         -v open="$(block_marker_open "$IFACE")" \
@@ -758,14 +758,28 @@ ip_strip_iface_stanzas() {
             }
             print
         }
-    ' "$INTERFACES_FILE" > "$tmp"
-    cat "$tmp" > "$INTERFACES_FILE"
+    ' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+    return 0
 }
+
+# The three ip_strip_* helpers take the file they edit as their argument -
+# the callers pass the real path, the tests a scratch copy - and remove their
+# own temp file the moment its content is copied back.
+#
+# That removal is the fix, not tidiness. Their only other cleanup is the
+# process-wide EXIT trap, and cmd_file runs every task inside $( ), where bash
+# drops the trap: every `system-setup file` run that wrote the network left
+# <file>.XXXXXX behind in /etc, one per helper. The same leak was closed for
+# /etc/fstab on 2026-08-30; these three were missed because the sweep that
+# found it looked for fstab.* only. CLEANUP_TMPFILES still registers the file,
+# as the net for a die() between mktemp and rm.
 
 # Drop 127.0.1.1 lines outside our block, and guarantee a localhost entry.
 ip_strip_hosts_lines() {
-    local tmp
-    tmp="$(mktemp "${HOSTS_FILE}.XXXXXX")"
+    local file="$1" tmp
+    tmp="$(mktemp "${file}.XXXXXX")"
     CLEANUP_TMPFILES+=("$tmp")
     awk -v open="$(block_marker_open)" -v close_marker="$(block_marker_close)" '
         $0 == open  { inb = 1; print; next }
@@ -773,17 +787,18 @@ ip_strip_hosts_lines() {
         inb         { print; next }
         $1 == "127.0.1.1" { next }
         { print }
-    ' "$HOSTS_FILE" > "$tmp"
-    cat "$tmp" > "$HOSTS_FILE"
-    if ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+localhost' "$HOSTS_FILE"; then
-        sed -i '1i 127.0.0.1\tlocalhost' "$HOSTS_FILE"
+    ' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+    if ! grep -qE '^[[:space:]]*127\.0\.0\.1[[:space:]]+localhost' "$file"; then
+        sed -i '1i 127.0.0.1\tlocalhost' "$file"
     fi
     return 0
 }
 
 ip_strip_resolv_lines() {
-    local tmp
-    tmp="$(mktemp "${RESOLV_FILE}.XXXXXX")"
+    local file="$1" tmp
+    tmp="$(mktemp "${file}.XXXXXX")"
     CLEANUP_TMPFILES+=("$tmp")
     awk -v open="$(block_marker_open)" -v close_marker="$(block_marker_close)" '
         $0 == open  { inb = 1; print; next }
@@ -791,8 +806,9 @@ ip_strip_resolv_lines() {
         inb         { print; next }
         ($1 == "nameserver" || $1 == "search" || $1 == "domain") { next }
         { print }
-    ' "$RESOLV_FILE" > "$tmp"
-    cat "$tmp" > "$RESOLV_FILE"
+    ' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
     return 0
 }
 
@@ -828,7 +844,7 @@ ip_write_resolv_head() {
 
 ip_write_resolv() {
     debug "rewriting $RESOLV_FILE"
-    ip_strip_resolv_lines
+    ip_strip_resolv_lines "$RESOLV_FILE"
     block_upsert "$RESOLV_FILE" "" "$(ip_resolv_block)"
     ip_write_resolv_head
     return 0
@@ -1026,11 +1042,11 @@ cmd_ip() {
     backup_once "$RESOLV_FILE"
 
     debug "rewriting $INTERFACES_FILE"
-    ip_strip_iface_stanzas
+    ip_strip_iface_stanzas "$INTERFACES_FILE"
     block_upsert "$INTERFACES_FILE" "$IFACE" "$(ip_interfaces_block)"
 
     debug "rewriting $HOSTS_FILE"
-    ip_strip_hosts_lines
+    ip_strip_hosts_lines "$HOSTS_FILE"
     block_upsert "$HOSTS_FILE" "" "$(ip_hosts_block)"
 
     debug "setting static hostname to $IP_FQDN"
