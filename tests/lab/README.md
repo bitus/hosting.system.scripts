@@ -9,9 +9,9 @@ ever run against a VM you are willing to lose — never a host you care about.
 Two things, neither of them committed:
 
 ```bash
-echo 'test-user@10.127.1.123' > tests/lab/target      # or export SS_LAB_HOST
+echo 'test-user@192.0.2.10' > tests/lab/target        # or export SS_LAB_HOST
 ssh-keygen -t ed25519 -N '' -f tests/lab/lab_key      # then install the .pub
-ssh-copy-id -i tests/lab/lab_key.pub test-user@10.127.1.123
+ssh-copy-id -i tests/lab/lab_key.pub test-user@192.0.2.10
 ```
 
 `target`, `lab_key*` and `known_hosts` are all gitignored — the host is
