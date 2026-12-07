@@ -3838,7 +3838,7 @@ help_main() {
 system-setup - basic configuration for freshly deployed Debian 12 VMs
 
 Usage:
-  system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart]
+  system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart] [--hosts-loopback]
   system-setup hdd <init|add|expand|remove|list> [...]
   system-setup docker [-n <cidr> [-s <bits>]] [--home <path>] | -u
   system-setup ntp [-s <server>]... | -u
@@ -3860,7 +3860,7 @@ EOF
 
 help_ip() {
     cat << 'EOF'
-system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart]
+system-setup ip <ip[/mask]> -n <fqdn> [-m <mask>] [-g <gw>] [-d <dns>]... [--no-ipv6] [--no-restart] [--hosts-loopback]
 
 Alias: system-setup network
 
@@ -3873,9 +3873,16 @@ Configures the static address, gateway, DNS and hostname of ens192.
   -d, --dns <ip>         repeatable; default: the gateway
       --no-ipv6          disable IPv6 persistently via /etc/sysctl.d
       --no-restart       write the configuration but do not restart networking
+      --hosts-loopback   map the hostname to 127.0.1.1 in /etc/hosts, not to
+                         the interface address
 
 Restarting networking drops any SSH session on the old address. Use
 --no-restart to stage the change and apply it on the next reboot.
+
+/etc/hosts maps the FQDN and short name to the interface address. A line you
+wrote yourself that names this host, outside the system-setup block, is kept
+as it is and the block is removed; a run that changes only /etc/hosts does
+not restart networking.
 EOF
 }
 
