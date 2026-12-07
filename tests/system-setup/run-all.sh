@@ -22,7 +22,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$REPO/system-setup"
 export SCRIPT
 
-SUITES=(validation ip-helpers inspect hdd-list file setup ntp hdd hdd-add hdd-remove
+SUITES=(validation ip-helpers ip inspect hdd-list file setup ntp hdd hdd-add hdd-remove
         hdd-expand docker docker-workspace docker-home bootstrap exec-bit)
 
 FSTAB_BEFORE="$(sudo md5sum /etc/fstab | cut -d' ' -f1)"
