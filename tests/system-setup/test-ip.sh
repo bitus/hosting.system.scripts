@@ -95,7 +95,31 @@ HOST_BEFORE="$FQDN"
 BAKS_BEFORE="$(ls -1 /etc/hosts.bak /etc/resolv.conf.bak /etc/resolv.conf.head.bak /etc/network/interfaces.bak 2>/dev/null)"
 INVOCATION="$(systemctl show -p InvocationID --value networking.service 2>/dev/null)"
 LIVE_ADDR="$(ip -4 -o addr show dev ens192 | awk '{ print $4 }')"
-PKI_BEFORE="$(grep '# pki-test' /etc/hosts || true)"
+# others -- every line of /etc/hosts outside our block that no case may touch:
+# not a 127.0.1.1 line, which is stripped by design, and not a line naming this
+# host, which cases add and remove on purpose. Whatever else the host carries -
+# hand-written lines for other services, comments, the IPv6 lines - must come
+# through every case byte-identical. Generic on purpose: it holds on any lab
+# host, and is never vacuous because one host happens to carry no such lines.
+others() {
+    sudo awk -v open="# >>> system-setup >>>" -v close_marker="# <<< system-setup <<<" \
+        -v fqdn="$FQDN" -v short="$SHORT" '
+        BEGIN { fqdn = tolower(fqdn); short = tolower(short) }
+        $0 == open         { inb = 1; next }
+        $0 == close_marker { inb = 0; next }
+        inb                { next }
+        $1 == "127.0.1.1"  { next }
+        {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^#/) break
+                n = tolower($i)
+                if (n == fqdn || n == short) next
+            }
+            print
+        }
+    ' /etc/hosts
+}
+OTHERS_BEFORE="$(others)"
 
 restore() {
     local f s
@@ -159,8 +183,8 @@ after() {
     if [ "$(ip -4 -o addr show dev ens192 | awk '{ print $4 }')" = "$LIVE_ADDR" ]; then ok; else
         bad "$id: the live address of ens192 changed"
     fi
-    if [ "$(grep '# pki-test' /etc/hosts || true)" = "$PKI_BEFORE" ]; then ok; else
-        bad "$id: the hand-written pki-test lines changed"
+    if [ "$(others)" = "$OTHERS_BEFORE" ]; then ok; else
+        bad "$id: a line outside our block that no case touches was changed"
     fi
     if sudo -n true 2>&1 | grep -q 'unable to resolve host'; then
         bad "$id: the host's own name no longer resolves"

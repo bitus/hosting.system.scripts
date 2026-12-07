@@ -214,7 +214,7 @@ docker:
   size: 24
 ntp:
   server:
-    - 10.127.1.254
+    - 192.0.2.254
 network:
   name: test.home.local
   ip: 10.9.9.9/24
