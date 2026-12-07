@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Unit tests for the `ip` file helpers (fix 2026-12-07): phase 1, the strip
-# helpers and their temp files; phase 2, the /etc/hosts helpers.
+# helpers and their temp files; phase 2, the /etc/hosts helpers; phase 3, the
+# /etc/hosts writer, its configured-check and the plan line.
 #
 # Sources the script and calls the helpers directly on SCRATCH COPIES in a
 # temp directory. Nothing under /etc is read or written, so this suite needs
@@ -251,6 +252,129 @@ if [ "$(block_extract "$F" "")" = "$(ip_hosts_block 127.0.1.1)" ]; then ok; else
     bad "T17: the existing block no longer matches :: $(block_extract "$F" "" | cat -A | tr '\n' '|')"
 fi
 set_host syslog.pnx.pnap.local syslog 10.8.1.14
+
+echo
+echo "=== Phase 3: writing /etc/hosts, and knowing when not to ==="
+
+# outside <file> -- every line not inside the managed block, markers excluded
+outside() {
+    awk -v open="$(block_marker_open)" -v close_marker="$(block_marker_close)" '
+        $0 == open         { inb = 1; next }
+        $0 == close_marker { inb = 0; next }
+        !inb               { print }
+    ' "$1"
+}
+
+# v1_hosts -- a host an earlier release provisioned: localhost, IPv6 lines, a
+# comment, a hand-written line for ANOTHER host, and our 127.0.1.1 block.
+v1_hosts() {
+    printf '127.0.0.1\tlocalhost\n\n'
+    printf '# The following lines are desirable for IPv6 capable hosts\n'
+    printf '::1     localhost ip6-localhost ip6-loopback\n'
+    printf 'ff02::1 ip6-allnodes\n'
+    ip_hosts_block 127.0.1.1
+    printf '10.8.1.30\tca.pnx.pnap.local\t# pki\n'
+}
+
+# write <file> -- run ip_write_hosts; stdout to $OUT, stderr to $ERR
+write() {
+    OUT="$(ip_write_hosts "$1" 2>"$SCRATCH/err")"
+    ERR="$(cat "$SCRATCH/err")"
+}
+
+has()   { grep -qF -- "$2" <<< "$1"; }
+md5()   { md5sum "$1" | cut -d' ' -f1; }
+
+set_host syslog.pnx.pnap.local syslog 10.8.1.14
+HAND='10.8.1.14  syslog.pnx.pnap.local  syslog'
+
+echo "--- W1/W2: the default moves an earlier release's block, once ---"
+unset IP_HOSTS_LOOPBACK
+F="$SCRATCH/W1"; v1_hosts > "$F"; BEFORE_OUT="$(outside "$F")"
+if ip_hosts_configured "$F"; then bad "W12: a 127.0.1.1 block counted as configured under the default"; else ok; fi
+write "$F"
+if [ "$(block_extract "$F" "")" = "$(ip_hosts_block 10.8.1.14)" ]; then ok; else bad "W1: block is '$(block_extract "$F" "" | tr '\n' '|')'"; fi
+if has "$OUT" "now maps to 10.8.1.14 instead of 127.0.1.1"; then ok; else bad "W1b: no migration notice :: $OUT"; fi
+if has "$OUT" "hosts: loopback"; then ok; else bad "W1c: the notice does not name the way back :: $OUT"; fi
+if [ "$(outside "$F")" = "$BEFORE_OUT" ]; then ok; else bad "W9a: a line outside the block changed"; fi
+if ip_hosts_configured "$F"; then ok; else bad "W2: not configured right after writing"; fi
+M="$(md5 "$F")"; write "$F"
+if [ "$(md5 "$F")" = "$M" ]; then ok; else bad "W2b: a second write changed the file"; fi
+if has "$OUT" "now maps"; then bad "W2c: the migration notice repeated on the second run"; else ok; fi
+
+echo "--- W3: --hosts-loopback, from the new block and on an untouched host ---"
+# shellcheck disable=SC2034  # read by the sourced helpers
+IP_HOSTS_LOOPBACK=1
+write "$F"
+if [ "$(block_extract "$F" "")" = "$(ip_hosts_block 127.0.1.1)" ]; then ok; else bad "W3: block is '$(block_extract "$F" "" | tr '\n' '|')'"; fi
+if has "$OUT" "now maps"; then bad "W3b: a notice for moving back to loopback"; else ok; fi
+if [ "$(outside "$F")" = "$BEFORE_OUT" ]; then ok; else bad "W9b: a line outside the block changed"; fi
+F="$SCRATCH/W3c"; v1_hosts > "$F"
+if ip_hosts_configured "$F"; then ok; else bad "W3c: an earlier release's block is not configured under --hosts-loopback"; fi
+unset IP_HOSTS_LOOPBACK
+
+echo "--- W4/W7: a hand-written line wins, and the next run does not loop ---"
+F="$SCRATCH/W4"; { v1_hosts; printf '%s\n' "$HAND"; } > "$F"; BEFORE_OUT="$(outside "$F")"
+write "$F"
+if [ -z "$(block_extract "$F" "")" ]; then ok; else bad "W4: our block survived next to the hand-written line"; fi
+if awk '$1 == "127.0.1.1" { f = 1 } END { exit(f ? 0 : 1) }' "$F"; then bad "W4b: a 127.0.1.1 line is left"; else ok; fi
+if grep -qxF -- "$HAND" "$F"; then ok; else bad "W4c: the hand-written line was altered"; fi
+if has "$OUT" "keeping the hand-written line: 10.8.1.14 syslog.pnx.pnap.local syslog"; then ok; else bad "W4d: not reported :: $OUT"; fi
+if [ -z "$ERR" ]; then ok; else bad "W4e: a warning for a correct line :: $ERR"; fi
+if [ "$(outside "$F")" = "$BEFORE_OUT" ]; then ok; else bad "W9c: a line outside the block changed"; fi
+if ip_hosts_configured "$F"; then ok; else bad "W7: not configured after honouring the line - every run would rewrite"; fi
+M="$(md5 "$F")"; write "$F"
+if [ "$(md5 "$F")" = "$M" ]; then ok; else bad "W7b: a second write changed the file"; fi
+
+echo "--- W5: the warning, in its two forms, and when it must stay quiet ---"
+F="$SCRATCH/W5"; { v1_hosts; printf '10.8.1.13  syslog.pnx.pnap.local  syslog\n'; } > "$F"; write "$F"
+if has "$ERR" "maps syslog.pnx.pnap.local to 10.8.1.13, not 10.8.1.14"; then ok; else bad "W5: no stale-address warning :: $ERR"; fi
+if grep -qxF '10.8.1.13  syslog.pnx.pnap.local  syslog' "$F"; then ok; else bad "W5b: the stale line was changed"; fi
+F="$SCRATCH/W5c"; { v1_hosts; printf '10.8.1.14  syslog\n'; } > "$F"; write "$F"
+if has "$ERR" "names syslog but not syslog.pnx.pnap.local"; then ok; else bad "W5c: no short-name-only warning :: $ERR"; fi
+F="$SCRATCH/W5d"; { v1_hosts; printf '10.9.0.5  syslog\n10.8.1.14  syslog.pnx.pnap.local\n'; } > "$F"; write "$F"
+if [ -z "$ERR" ]; then ok; else bad "W5d: warned although one line maps the FQDN to the address :: $ERR"; fi
+
+echo "--- W6: --hosts-loopback with a hand-written line says it did nothing ---"
+F="$SCRATCH/W6"; { v1_hosts; printf '%s\n' "$HAND"; } > "$F"
+# shellcheck disable=SC2034  # read by the sourced helpers
+IP_HOSTS_LOOPBACK=1
+write "$F"
+if has "$OUT" "--hosts-loopback has no effect"; then ok; else bad "W6: no 'no effect' message :: $OUT"; fi
+if [ -z "$(block_extract "$F" "")" ]; then ok; else bad "W6b: the switch wrote a block despite the hand-written line"; fi
+unset IP_HOSTS_LOOPBACK
+
+echo "--- W8: a stray 127.0.1.1 next to a hand-written line is the conflict ---"
+F="$SCRATCH/W8"; printf '127.0.0.1\tlocalhost\n127.0.1.1\tsyslog\n%s\n' "$HAND" > "$F"
+if ip_hosts_configured "$F"; then bad "W8: configured with a second mapping present"; else ok; fi
+write "$F"
+if ip_hosts_configured "$F"; then ok; else bad "W8b: still not configured after one write"; fi
+
+echo "--- W10: a missing localhost line is added, in both modes ---"
+F="$SCRATCH/W10a"; v1_hosts | grep -v '^127\.0\.0\.1' > "$F"; write "$F"
+if [ "$(grep -c '^127\.0\.0\.1' "$F")" = 1 ]; then ok; else bad "W10a: block mode"; fi
+F="$SCRATCH/W10b"; { v1_hosts | grep -v '^127\.0\.0\.1'; printf '%s\n' "$HAND"; } > "$F"; write "$F"
+if [ "$(grep -c '^127\.0\.0\.1' "$F")" = 1 ]; then ok; else bad "W10b: hand-written mode"; fi
+
+echo "--- W11: the plan line, in every form ---"
+F="$SCRATCH/W11a"; v1_hosts > "$F"
+if [ "$(ip_hosts_plan_line "$F")" = '10.8.1.14 syslog.pnx.pnap.local syslog' ]; then ok; else bad "W11a: '$(ip_hosts_plan_line "$F")'"; fi
+# shellcheck disable=SC2034  # read by the sourced helpers
+IP_HOSTS_LOOPBACK=1
+if [ "$(ip_hosts_plan_line "$F")" = '127.0.1.1 syslog.pnx.pnap.local syslog (--hosts-loopback)' ]; then ok; else bad "W11b: '$(ip_hosts_plan_line "$F")'"; fi
+unset IP_HOSTS_LOOPBACK
+F="$SCRATCH/W11c"; { v1_hosts; printf '%s\n' "$HAND"; } > "$F"
+if [ "$(ip_hosts_plan_line "$F")" = 'keeping the hand-written line: 10.8.1.14 syslog.pnx.pnap.local syslog' ]; then ok; else bad "W11c: '$(ip_hosts_plan_line "$F")'"; fi
+F="$SCRATCH/W11d"; { v1_hosts; printf '%s\n10.9.0.5  syslog\n' "$HAND"; } > "$F"
+if has "$(ip_hosts_plan_line "$F")" "(and 1 more)"; then ok; else bad "W11d: '$(ip_hosts_plan_line "$F")'"; fi
+if [ "$(ip_hosts_plan_line "$SCRATCH/no-such-file")" = '10.8.1.14 syslog.pnx.pnap.local syslog' ]; then ok; else bad "W11e: an unreadable file broke the plan line"; fi
+
+echo "--- W13: ip_write_hosts leaves no temp file inside \$( ), in either mode ---"
+mkdir -p "$SCRATCH/w13a" "$SCRATCH/w13b"
+F="$SCRATCH/w13a/hosts"; v1_hosts > "$F"; _="$(ip_write_hosts "$F" 2>&1)"
+if [ "$(strays "$F")" = 0 ]; then ok; else bad "W13a: block mode left $(strays "$F")"; fi
+F="$SCRATCH/w13b/hosts"; { v1_hosts; printf '%s\n' "$HAND"; } > "$F"; _="$(ip_write_hosts "$F" 2>&1)"
+if [ "$(strays "$F")" = 0 ]; then ok; else bad "W13b: hand-written mode left $(strays "$F")"; fi
 
 echo
 echo "passed: $PASS   failed: $FAIL"
